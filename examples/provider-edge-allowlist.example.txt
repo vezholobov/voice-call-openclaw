@@ -1,0 +1,5 @@
+# One provider edge IP per line. Fill from provider docs/support and from packet captures.
+# These are placeholders; do not assume they are correct for your account.
+__PROVIDER_SIP_EDGE_IP_1__
+__PROVIDER_SIP_EDGE_IP_2__
+__PROVIDER_RTP_EDGE_IP_1__

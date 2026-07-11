@@ -1,0 +1,27 @@
+services:
+  asterisk:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: voice-call-asterisk:local
+    container_name: voice-call-asterisk
+    restart: unless-stopped
+    network_mode: host   # SIP/RTP need host networking; Docker bridge NAT breaks SDP/RTP.
+    cap_add:
+      - NET_ADMIN
+    volumes:
+      - ./conf/pjsip.conf:/etc/asterisk/pjsip.conf:ro
+      - ./conf/extensions.conf:/etc/asterisk/extensions.conf:ro
+      - ./conf/rtp.conf:/etc/asterisk/rtp.conf:ro
+      - ./conf/manager.conf:/etc/asterisk/manager.conf:ro
+      - ./conf/modules.conf:/etc/asterisk/modules.conf:ro
+      - ./var:/var/lib/asterisk
+      - ./logs:/var/log/asterisk
+      - /etc/localtime:/etc/localtime:ro
+    environment:
+      - ASTERISK_VERSION=20
+    healthcheck:
+      test: ["CMD", "/usr/sbin/asterisk", "-rx", "core show version"]
+      interval: 30s
+      timeout: 10s
+      retries: 3

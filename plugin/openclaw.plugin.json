@@ -1,0 +1,65 @@
+{
+  "id": "novofon-voice-call",
+  "activation": {
+    "onStartup": true,
+    "onCommands": ["novofon-call"]
+  },
+  "contracts": {
+    "tools": ["voice_call_novofon"]
+  },
+  "configSchema": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {
+      "enabled": { "type": "boolean", "default": false },
+      "fromNumber": { "type": "string", "description": "Caller ID in E.164, for example +15550100000" },
+      "toNumber": { "type": "string", "description": "Optional default destination in E.164" },
+      "inboundPolicy": { "type": "string", "enum": ["disabled", "allowlist", "open"], "default": "disabled" },
+      "allowFrom": { "type": "array", "items": { "type": "string" }, "default": [] },
+      "sessionDir": { "type": "string", "default": "/home/node/.openclaw/voice/novofon/sessions" },
+      "maxConcurrentCalls": { "type": "integer", "minimum": 1, "default": 1 },
+      "ringTimeoutMs": { "type": "integer", "minimum": 1000, "default": 30000 },
+      "maxDurationSeconds": { "type": "integer", "minimum": 10, "default": 600 },
+      "novofon": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "asteriskHost": { "type": "string", "default": "__AST_HOST__" },
+          "asteriskAmiPort": { "type": "integer", "minimum": 1, "default": 15038 },
+          "asteriskAmiUser": { "type": "string", "default": "openclaw-agent" },
+          "asteriskAmiSecret": { "type": "string" },
+          "sipEndpoint": { "type": "string", "default": "novofon-out" },
+          "dialplanContext": { "type": "string", "default": "from-novofon" },
+          "dialplanExtension": { "type": "string", "default": "100" },
+          "dialplanPriority": { "type": "integer", "minimum": 1, "default": 1 },
+          "audioSocketVariable": { "type": "string", "default": "AUDIO_SOCKET" },
+          "audioSocketHost": { "type": "string", "default": "127.0.0.1" },
+          "audioSocketPort": { "type": "integer", "minimum": 1, "default": 8090 },
+          "webhookAllowFrom": { "type": "array", "items": { "type": "string" }, "default": [] },
+          "webhookSharedSecret": { "type": "string" },
+          "skipWebhookIpAllowlist": { "type": "boolean", "default": false },
+          "bridgeEventsUrl": { "type": "string" }
+        },
+        "required": ["asteriskHost", "asteriskAmiPort", "asteriskAmiUser"]
+      },
+      "serve": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "port": { "type": "integer", "minimum": 1, "default": 3338 },
+          "bind": { "type": "string", "default": "0.0.0.0" },
+          "path": { "type": "string", "default": "/voice/webhook" }
+        }
+      },
+      "skipSignatureVerification": { "type": "boolean", "default": false }
+    },
+    "required": ["enabled", "novofon"]
+  },
+  "uiHints": {
+    "novofon.asteriskHost": { "label": "Asterisk host", "placeholder": "__AST_HOST__" },
+    "novofon.asteriskAmiPort": { "label": "AMI relay port", "placeholder": "15038" },
+    "novofon.asteriskAmiUser": { "label": "AMI user", "placeholder": "openclaw-agent" },
+    "novofon.asteriskAmiSecret": { "label": "AMI secret", "sensitive": true },
+    "fromNumber": { "label": "Caller ID (E.164)", "placeholder": "+15550100000" }
+  }
+}

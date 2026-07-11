@@ -1,0 +1,12 @@
+# Copy these into the bot runtime environment / compose override / secret store.
+NOVOFON_ASTERISK_HOST=__AST_HOST__
+NOVOFON_ASTERISK_AMI_PORT=15038
+NOVOFON_ASTERISK_AMI_USER=openclaw-agent
+NOVOFON_ASTERISK_AMI_SECRET=__AMI_SECRET__
+NOVOFON_SESSION_DIR=/home/node/.openclaw/voice/novofon/sessions
+NOVOFON_AUDIO_SOCKET_HOST=127.0.0.1
+NOVOFON_AUDIO_SOCKET_PORT=8090
+# Optional webhook hardening:
+NOVOFON_WEBHOOK_SECRET=__WEBHOOK_SECRET__
+# Development only; keep unset in production:
+# NOVOFON_SKIP_WEBHOOK_ALLOWLIST=1

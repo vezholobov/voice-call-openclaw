@@ -1,0 +1,21 @@
+[Unit]
+Description=Asterisk AMI relay (127.0.0.1:5038 -> 0.0.0.0:15038 for Docker bridge containers)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/socat -d -d TCP-LISTEN:15038,reuseaddr,fork,bind=0.0.0.0 TCP:127.0.0.1:5038
+Restart=always
+RestartSec=3
+User=nobody
+Group=nogroup
+StandardOutput=journal
+StandardError=journal
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,24 @@
+{
+  "plugins": {
+    "entries": {
+      "novofon-voice-call": {
+        "enabled": true,
+        "config": {
+          "enabled": true,
+          "fromNumber": "+15550100000",
+          "sessionDir": "/home/node/.openclaw/voice/novofon/sessions",
+          "maxConcurrentCalls": 1,
+          "novofon": {
+            "asteriskHost": "__AST_HOST__",
+            "asteriskAmiPort": 15038,
+            "asteriskAmiUser": "openclaw-agent",
+            "sipEndpoint": "novofon-out",
+            "audioSocketHost": "127.0.0.1",
+            "audioSocketPort": 8090,
+            "webhookAllowFrom": ["__PROVIDER_WEBHOOK_IP_1__"]
+          }
+        }
+      }
+    }
+  }
+}

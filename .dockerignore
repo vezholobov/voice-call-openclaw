@@ -1,0 +1,11 @@
+node_modules
+.git
+.github
+docs
+*.tgz
+.env
+.env.*
+!.env.example
+diag
+*.pcap
+*.log

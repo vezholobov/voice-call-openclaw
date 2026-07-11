@@ -1,0 +1,95 @@
+# novofon-voice-call OpenClaw plugin
+
+Standalone OpenClaw plugin that registers the `voice_call_novofon` tool. It is
+self-contained: it does not import OpenClaw's workspace-only
+`extensions/voice-call` internals.
+
+## What it does
+
+- Creates a per-call session JSON with `callId`, destination, caller ID, task,
+  language and constraints.
+- Sends Asterisk AMI `Originate` to start a SIP call and run `AudioSocket` with
+  that `callId`.
+- Supports `hangup` through AMI `Hangup`.
+- Supports `status/get_status` and merges live AMI state with session JSON so the
+  bot can read transcript/result written by the bridge.
+- Parses optional provider webhooks into normalized call events.
+
+It does **not** own live speech. The Python bridge owns ASR/LLM/TTS because live
+PCM is delivered by Asterisk AudioSocket, not by OpenClaw.
+
+## Build
+
+```bash
+npm install
+npm test
+npm pack
+```
+
+The packed tarball must contain `dist/index.js`; `openclaw plugins install` will
+reject TypeScript-only packages.
+
+## Install in a bot
+
+```bash
+docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/home/node/.openclaw/
+docker exec openclaw-bot-N openclaw plugins install /home/node/.openclaw/openclaw-novofon-voice-call-*.tgz --force
+docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
+docker restart openclaw-bot-N
+```
+
+## Minimal config
+
+Prefer env vars for secrets.
+
+```json5
+{
+  "plugins": {
+    "entries": {
+      "novofon-voice-call": {
+        "enabled": true,
+        "config": {
+          "enabled": true,
+          "fromNumber": "+15550100000",
+          "sessionDir": "/home/node/.openclaw/voice/novofon/sessions",
+          "novofon": {
+            "asteriskHost": "__AST_HOST__",
+            "asteriskAmiPort": 15038,
+            "asteriskAmiUser": "openclaw-agent",
+            "sipEndpoint": "novofon-out",
+            "audioSocketHost": "127.0.0.1",
+            "audioSocketPort": 8090
+          }
+        }
+      }
+    }
+  }
+}
+```
+
+```bash
+export NOVOFON_ASTERISK_AMI_SECRET='<local AMI secret>'
+```
+
+## Tool examples
+
+```json
+{
+  "action": "call",
+  "to": "+15550100001",
+  "task": "Call the business, ask whether the order is ready, and summarize the answer.",
+  "language": "ru"
+}
+```
+
+```json
+{ "action": "get_status", "callId": "<uuid>" }
+```
+
+## Why not extend the stock OpenClaw voice-call plugin?
+
+The stock plugin is tied to providers that expose media streams or provider-side
+voice workflows. Novofon-style providers expose SIP/RTP but no live PCM over
+HTTP. Also, the built-in OpenClaw extension imports workspace-only SDK aliases;
+copying it into a standalone tarball fails. This plugin is intentionally small:
+AMI control plane only, bridge handles audio.

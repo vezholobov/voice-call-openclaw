@@ -1,0 +1,19 @@
+[Unit]
+Description=AudioSocket to Realtime bridge for OpenClaw voice calls
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/voice-call-openclaw
+EnvironmentFile=/opt/voice-call-openclaw/bridge/audiosocket_bridge.env
+ExecStart=/opt/voice-call-openclaw/.venv/bin/python /opt/voice-call-openclaw/bridge/audiosocket_bridge.py --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=3
+User=voicecall
+Group=voicecall
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
