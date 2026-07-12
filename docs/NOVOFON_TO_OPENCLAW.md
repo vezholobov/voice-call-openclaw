@@ -241,8 +241,8 @@ npm install
 npm test
 npm pack
 
-docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/home/node/.openclaw/
-docker exec openclaw-bot-N openclaw plugins install /home/node/.openclaw/openclaw-novofon-voice-call-*.tgz --force
+docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/var/lib/openclaw/
+docker exec openclaw-bot-N openclaw plugins install /var/lib/openclaw/openclaw-novofon-voice-call-*.tgz --force
 docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
 docker restart openclaw-bot-N
 ```
@@ -254,7 +254,7 @@ NOVOFON_ASTERISK_HOST=__AST_HOST__
 NOVOFON_ASTERISK_AMI_PORT=15038
 NOVOFON_ASTERISK_AMI_USER=openclaw-agent
 NOVOFON_ASTERISK_AMI_SECRET=<AMI secret>
-NOVOFON_SESSION_DIR=/home/node/.openclaw/voice/novofon/sessions
+NOVOFON_SESSION_DIR=/var/lib/openclaw/voice/novofon/sessions
 ```
 
 ## 10. First bot call

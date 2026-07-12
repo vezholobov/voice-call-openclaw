@@ -16,7 +16,7 @@
       "toNumber": { "type": "string", "description": "Optional default destination in E.164" },
       "inboundPolicy": { "type": "string", "enum": ["disabled", "allowlist", "open"], "default": "disabled" },
       "allowFrom": { "type": "array", "items": { "type": "string" }, "default": [] },
-      "sessionDir": { "type": "string", "default": "/home/node/.openclaw/voice/novofon/sessions" },
+      "sessionDir": { "type": "string", "default": "/var/lib/openclaw/voice/novofon/sessions", "description": "Per-call session JSON directory. Override with NOVOFON_SESSION_DIR env var or plugin config." },
       "maxConcurrentCalls": { "type": "integer", "minimum": 1, "default": 1 },
       "ringTimeoutMs": { "type": "integer", "minimum": 1000, "default": 30000 },
       "maxDurationSeconds": { "type": "integer", "minimum": 10, "default": 600 },

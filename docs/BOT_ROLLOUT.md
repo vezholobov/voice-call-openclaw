@@ -17,8 +17,8 @@ Good for a small trusted fleet. Use separate `sessionDir` values per bot to keep
 transcripts and call state isolated:
 
 ```text
-/home/node/.openclaw/voice/novofon/bot-a/sessions
-/home/node/.openclaw/voice/novofon/bot-b/sessions
+/var/lib/openclaw/voice/novofon/bot-a/sessions
+/var/lib/openclaw/voice/novofon/bot-b/sessions
 ```
 
 ## Option 2 — isolated stack per bot
@@ -36,7 +36,7 @@ AMI secret, bridge port and session directory.
 
 | Source path | Destination | Notes |
 |---|---|---|
-| `plugin/openclaw-novofon-voice-call-*.tgz` | bot container `/home/node/.openclaw/` | Build with `npm pack` after `npm test`. |
+| `plugin/openclaw-novofon-voice-call-*.tgz` | bot container `/var/lib/openclaw/` | Build with `npm pack` after `npm test`. |
 | `examples/openclaw-plugin-config.example.json` | local operator notes | Copy into the bot config system and fill placeholders. |
 | `examples/bot-env.example` | bot env/secret store | Never commit the filled file. |
 | `bridge/audiosocket_bridge.py` | host running the bridge | Shared or per-bot. |
@@ -58,8 +58,8 @@ npm pack
 2. Copy and install in the target bot:
 
 ```bash
-docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/home/node/.openclaw/
-docker exec openclaw-bot-N openclaw plugins install /home/node/.openclaw/openclaw-novofon-voice-call-*.tgz --force
+docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/var/lib/openclaw/
+docker exec openclaw-bot-N openclaw plugins install /var/lib/openclaw/openclaw-novofon-voice-call-*.tgz --force
 docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
 docker restart openclaw-bot-N
 ```

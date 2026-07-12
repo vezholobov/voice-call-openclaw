@@ -6,7 +6,7 @@
         "config": {
           "enabled": true,
           "fromNumber": "+15550100000",
-          "sessionDir": "/home/node/.openclaw/voice/novofon/sessions",
+          "sessionDir": "/var/lib/openclaw/voice/novofon/sessions",
           "maxConcurrentCalls": 1,
           "novofon": {
             "asteriskHost": "__AST_HOST__",

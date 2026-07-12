@@ -3,7 +3,7 @@
 ## Where things live on disk
 
 ```text
-/var/lib/__ASTERISK_DIR__/voice/novofon/sessions/<uuid>.json    per-call JSON
+/var/lib/openclaw/voice/novofon/sessions/<uuid>.json    per-call JSON
 /var/log/__ASTERISK_DIR__/full                                asterisk dialplan logs
 journalctl -u audiosocket-bridge.service               bridge logs
 ~/.openclaw/extensions/novofon-voice-call/dist/        plugin after install

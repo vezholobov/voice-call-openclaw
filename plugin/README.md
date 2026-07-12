@@ -32,8 +32,8 @@ reject TypeScript-only packages.
 ## Install in a bot
 
 ```bash
-docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/home/node/.openclaw/
-docker exec openclaw-bot-N openclaw plugins install /home/node/.openclaw/openclaw-novofon-voice-call-*.tgz --force
+docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/var/lib/openclaw/
+docker exec openclaw-bot-N openclaw plugins install /var/lib/openclaw/openclaw-novofon-voice-call-*.tgz --force
 docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
 docker restart openclaw-bot-N
 ```
@@ -51,7 +51,7 @@ Prefer env vars for secrets.
         "config": {
           "enabled": true,
           "fromNumber": "+15550100000",
-          "sessionDir": "/home/node/.openclaw/voice/novofon/sessions",
+          "sessionDir": "/var/lib/openclaw/voice/novofon/sessions",
           "novofon": {
             "asteriskHost": "__AST_HOST__",
             "asteriskAmiPort": 15038,

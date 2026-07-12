@@ -49,7 +49,7 @@ AUDIO_TYPE_RATES = {
 }
 DEFAULT_AUDIO_TYPE = 0x10
 DEFAULT_AUDIO_PAYLOAD_LEN = 320  # 20 ms of signed-linear 16-bit audio at 8 kHz.
-DEFAULT_SESSION_DIR = "/home/user/.openclaw_bot_6_data/voice/novofon/sessions"
+DEFAULT_SESSION_DIR = "/var/lib/openclaw/voice/novofon/sessions"
 DEFAULT_MODEL = "gpt-realtime"
 DEFAULT_VOICE = "alloy"
 OPENAI_RATE = 24000

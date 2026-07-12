@@ -91,7 +91,7 @@ export const NovofonVoiceCallConfigSchema = z
     sessionDir: z
       .string()
       .min(1)
-      .default("/home/node/.openclaw/voice/novofon/sessions"),
+      .default("/var/lib/openclaw/voice/novofon/sessions"),
   })
   .strict();
 export type NovofonVoiceCallConfig = z.infer<typeof NovofonVoiceCallConfigSchema>;
