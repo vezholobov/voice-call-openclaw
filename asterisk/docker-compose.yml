@@ -16,6 +16,7 @@ services:
       - ./conf/manager.conf:/etc/asterisk/manager.conf:ro
       - ./conf/modules.conf:/etc/asterisk/modules.conf:ro
       - ./var:/var/lib/asterisk
+      - ./scripts/novofon_inbound_session.sh:/var/lib/asterisk/voice/novofon/novofon_inbound_session.sh:ro
       - ./logs:/var/log/asterisk
       - /etc/localtime:/etc/localtime:ro
     environment:

@@ -9,6 +9,22 @@ export type CallSessionStatus =
   | "completed"
   | "failed";
 
+export type ConsultMode = "off" | "guarded";
+
+export interface PhoneDuty {
+  active: boolean;
+  dutyId: string;
+  ownerName: string;
+  briefing: string;
+  activeFrom: string;
+  activeUntil?: string;
+  createdAt: string;
+  updatedAt: string;
+  deliverySessionKey?: string;
+  deliveryRunId?: string;
+  deliveryToolCallId?: string;
+}
+
 export interface CallSession {
   callId: string;
   to: string;
@@ -24,13 +40,49 @@ export interface CallSession {
   constraints?: string[];
   transcript?: Array<{ speaker: "assistant" | "callee" | "system"; text: string; at: string }>;
   instructions?: string;
+  direction?: "inbound" | "outbound";
+  caller?: string;
+  dutyId?: string;
+  briefing?: string;
+  consult?: {
+    mode: ConsultMode;
+    used?: boolean;
+    count?: number;
+    requestedAt?: string;
+    completedAt?: string;
+    prompt?: string;
+    result?: unknown;
+    error?: string;
+  };
+  delivery?: {
+    sessionKey?: string;
+    runId?: string;
+    toolCallId?: string;
+    registeredAt?: string;
+    observedCompletedAt?: string;
+    lastReason?: string;
+    lastAttemptAt?: string;
+    nextTurnInjection?: {
+      enqueued: boolean;
+      id?: string;
+      sessionKey?: string;
+      at: string;
+      error?: string;
+    };
+    systemEvent?: {
+      enqueued: boolean;
+      id?: string;
+      at: string;
+      error?: string;
+    };
+  };
   result?: {
     success?: boolean;
     summary?: string;
     reservationTime?: string;
     alternativeOffered?: string;
     confirmationName?: string;
-    error?: string;
+    error?: unknown;
   };
 }
 
@@ -74,6 +126,57 @@ export async function patchCallSession(
   };
   await writeCallSession(sessionDir, updated);
   return updated;
+}
+
+export function phoneDutyPath(sessionDir: string): string {
+  return path.join(sessionDir, ".phone-duty");
+}
+
+export async function writePhoneDuty(sessionDir: string, duty: PhoneDuty): Promise<string> {
+  await fs.mkdir(sessionDir, { recursive: true });
+  const file = phoneDutyPath(sessionDir);
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  await fs.writeFile(tmp, `${JSON.stringify(duty, null, 2)}\n`, "utf8");
+  await fs.rename(tmp, file);
+  return file;
+}
+
+export async function readPhoneDuty(sessionDir: string, now: Date = new Date()): Promise<PhoneDuty | null> {
+  const text = await fs.readFile(phoneDutyPath(sessionDir), "utf8").catch(() => "");
+  if (!text.trim()) return null;
+  let parsed: PhoneDuty;
+  try {
+    parsed = JSON.parse(text) as PhoneDuty;
+  } catch {
+    return null;
+  }
+  if (!parsed.active) return null;
+  if (parsed.activeFrom && Date.parse(parsed.activeFrom) > now.getTime()) return null;
+  if (parsed.activeUntil && Date.parse(parsed.activeUntil) <= now.getTime()) return null;
+  return parsed;
+}
+
+export async function disablePhoneDuty(sessionDir: string): Promise<string> {
+  const text = await fs.readFile(phoneDutyPath(sessionDir), "utf8").catch(() => "");
+  let previous: Partial<PhoneDuty> = {};
+  if (text.trim()) {
+    try {
+      previous = JSON.parse(text) as Partial<PhoneDuty>;
+    } catch {
+      previous = {};
+    }
+  }
+  const now = new Date().toISOString();
+  return writePhoneDuty(sessionDir, {
+    active: false,
+    dutyId: typeof previous.dutyId === "string" ? previous.dutyId : "disabled",
+    ownerName: typeof previous.ownerName === "string" ? previous.ownerName : "Виталий",
+    briefing: typeof previous.briefing === "string" ? previous.briefing : "",
+    activeFrom: typeof previous.activeFrom === "string" ? previous.activeFrom : now,
+    ...(typeof previous.activeUntil === "string" ? { activeUntil: previous.activeUntil } : {}),
+    createdAt: typeof previous.createdAt === "string" ? previous.createdAt : now,
+    updatedAt: now,
+  });
 }
 
 export function buildRestaurantCallTask(params: {

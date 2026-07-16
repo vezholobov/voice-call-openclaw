@@ -17,7 +17,9 @@ flowchart LR
   Human[Caller / callee] <-->|PSTN| Provider[Novofon cloud PBX]
   Provider <-->|SIP + RTP| Ast[Asterisk 20\nPJSIP + app_audiosocket]
   Ast <-->|AudioSocket PCM| Bridge[Python bridge\nASR + LLM + TTS]
-  Bridge <-->|Realtime WebSocket| RT[Realtime model]
+  Bridge <-->|Realtime WebSocket\nSTT + dialog text| RT[OpenAI Realtime v1/v2]
+  Bridge -->|streaming TTS| EL[ElevenLabs v2 voice]
+  Bridge <-->|Agent WebSocket\nASR + LLM + TTS| ELA[ElevenLabs Agent v2.7]
 
   Bot[OpenClaw bot] -->|voice_call_novofon tool| Plugin[Standalone plugin]
   Plugin -->|AMI over socat relay| Ast
@@ -29,8 +31,10 @@ flowchart LR
 ```text
 plugin/             Standalone TypeScript OpenClaw plugin. Registers the
                     voice_call_novofon tool and speaks AMI to Asterisk.
-bridge/             Python AudioSocket server. Starts the realtime voice model,
-                    returns audio before the human speaks, writes transcript/result.
+bridge/             Python AudioSocket servers. v1 starts OpenAI Realtime
+                    (STT+LLM+TTS). v2 starts OpenAI Realtime text mode and
+                    sends assistant text to ElevenLabs streaming TTS. v2.7
+                    uses ElevenLabs Conversational AI Agent for ASR+LLM+TTS.
 asterisk/           Docker Asterisk 20 build and sanitized config templates.
 scripts/systemd/    AMI relay and bridge service templates.
 scripts/            Router/firewall helper and secret/PII scanner.
@@ -80,7 +84,17 @@ python3 -m venv .venv
 pip install 'websockets>=11' numpy scipy
 cp bridge/audiosocket_bridge.env.example bridge/audiosocket_bridge.env
 $EDITOR bridge/audiosocket_bridge.env
+
+# v1: OpenAI Realtime voice (STT+LLM+TTS)
 python3 bridge/audiosocket_bridge.py
+
+# v2: OpenAI Realtime text + ElevenLabs TTS voice
+# Requires ELEVENLABS_API_KEY in bridge/audiosocket_bridge.env.
+python3 bridge/audiosocket_bridge_elevenlabs.py
+
+# v2.7: fully ElevenLabs Agent path (ASR+LLM+TTS, no OpenAI in bridge)
+# Requires ELEVENLABS_AGENT_ID and, for private agents, ELEVENLABS_API_KEY.
+python3 bridge/audiosocket_bridge_elevenlabs_agent.py
 
 # 4) Build and install plugin in each OpenClaw bot.
 cd plugin
@@ -109,9 +123,51 @@ docker restart openclaw-bot-N
 ```bash
 ./scripts/scan-secrets.sh .
 cd plugin && npm test
-cd ../bridge && python test_audiosocket_bridge.py -v
+cd ../bridge && python test_audiosocket_bridge.py -v && python test_audiosocket_bridge_elevenlabs.py -v && python test_audiosocket_bridge_elevenlabs_agent.py -v
 cd ../asterisk && docker compose config -q
 ```
+
+## ElevenLabs v2 voice notes
+
+`bridge/audiosocket_bridge_elevenlabs.py` keeps OpenAI Realtime for STT/dialog,
+but requests text output only and streams that text through ElevenLabs TTS. The
+cheap/fast default model is `eleven_flash_v2_5` with `pcm_16000` output.
+
+With the free ElevenLabs test key, API use of native Russian Voice Library voices
+returned HTTP 402 (`paid_plan_required`). The repo therefore defaults to the
+working premade male voice `cjVigY5qzO86Huf0OWal` (Eric). For a native Russian
+male voice after upgrading/adding a library voice, set `ELEVENLABS_VOICE_ID` to
+one of the candidates documented in `bridge/audiosocket_bridge.env.example`,
+for example Egor `C1Jbh3J5Tp1r1TyKaVSY`.
+
+## ElevenLabs v2.7 Agent notes
+
+`bridge/audiosocket_bridge_elevenlabs_agent.py` removes OpenAI from the in-call
+media path. It connects AudioSocket directly to an ElevenLabs Conversational AI
+Agent WebSocket: ElevenLabs does ASR, the text model, and TTS in one realtime
+agent session. This avoids the v2 double-hop of OpenAI text response followed by
+separate ElevenLabs TTS generation.
+
+Fast/cheap ElevenLabs-hosted LLM choices exposed by the Agent API include
+`qwen3-4b` (cheapest/fastest default), `qwen3-30b-a3b` or `qwen36-35b-a3b`
+(better balance), and `qwen35-397b-a17b` (heavier/quality). Keep the Agent
+language set to `ru` and set `ELEVENLABS_VOICE_ID` to a native Russian male
+voice after the ElevenLabs plan/voice permissions are upgraded.
+
+## Inbound phone duty
+
+Inbound PSTN calls are fail-closed behind a persistent phone-duty control plane.
+Asterisk calls `POST /voice/inbound-session` before `Answer()`; inactive/expired
+duty or an unavailable gateway causes `Hangup(21)`. The plugin preserves the
+AudioSocket UUID and writes an `inbound` session with `consult.mode=guarded`.
+
+The `voice_call_novofon` tool manages duty through `phone_duty_set`,
+`phone_duty_get`, and `phone_duty_disable`. A single guarded OpenClaw consult is
+available through the ElevenLabs client tool `consult_openclaw`; outbound
+sessions remain `consult.mode=off` and receive an explicit empty client-tool
+list. All control routes use OpenClaw gateway authentication. Completion results
+are persisted in session JSON and `.completion-events.jsonl`, and duty created
+from an OpenClaw tool session carries its delivery session key into inbound calls.
 
 ## License
 

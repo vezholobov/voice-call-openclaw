@@ -1,0 +1,23 @@
+[Unit]
+Description=AudioSocket to ElevenLabs Conversational AI Agent bridge for OpenClaw voice calls
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/voice-call-openclaw
+EnvironmentFile=/opt/voice-call-openclaw/bridge/audiosocket_bridge.env
+ExecStart=/opt/voice-call-openclaw/.venv/bin/python /opt/voice-call-openclaw/bridge/audiosocket_bridge_elevenlabs_agent.py --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=3
+User=voicecall
+Group=voicecall
+NoNewPrivileges=true
+PrivateTmp=true
+# Keep host/VPN DNS untouched while using systemd-resolved split DNS inside
+# this latency-sensitive service. The leading '-' keeps the unit portable to
+# hosts where the systemd-resolved stub file is unavailable.
+BindReadOnlyPaths=-/run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf
+
+[Install]
+WantedBy=multi-user.target

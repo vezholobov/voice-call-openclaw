@@ -62,11 +62,25 @@ pip install 'websockets>=11' numpy scipy
 cp bridge/audiosocket_bridge.env.example bridge/audiosocket_bridge.env
 $EDITOR bridge/audiosocket_bridge.env
 python3 bridge/test_audiosocket_bridge.py -v
+python3 bridge/test_audiosocket_bridge_elevenlabs.py -v
+python3 bridge/test_audiosocket_bridge_elevenlabs_agent.py -v
+
+# v1: OpenAI Realtime does STT + dialog + TTS.
 python3 bridge/audiosocket_bridge.py --host 127.0.0.1 --port 8090
+
+# v2: OpenAI Realtime does STT + dialog text, ElevenLabs generates TTS.
+# Requires OPENAI_API_KEY, ELEVENLABS_API_KEY, and ELEVENLABS_VOICE_ID.
+python3 bridge/audiosocket_bridge_elevenlabs.py --host 127.0.0.1 --port 8090
+
+# v2.7: ElevenLabs Agent does ASR + LLM + TTS; OpenAI is not in the bridge path.
+# Requires ELEVENLABS_AGENT_ID and, for private agents, ELEVENLABS_API_KEY.
+python3 bridge/audiosocket_bridge_elevenlabs_agent.py --host 127.0.0.1 --port 8090
 ```
 
-For systemd, adjust `scripts/systemd/audiosocket-bridge.service` paths and copy
-it to `/etc/systemd/system/`.
+For systemd, adjust `scripts/systemd/audiosocket-bridge.service` (v1),
+`scripts/systemd/audiosocket-bridge-elevenlabs.service` (v2), or
+`scripts/systemd/audiosocket-bridge-elevenlabs-agent.service` (v2.7) paths and
+copy one of them to `/etc/systemd/system/`.
 
 ## 5. Build and install the OpenClaw plugin
 

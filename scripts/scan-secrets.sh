@@ -61,6 +61,15 @@ def is_placeholder(value: str) -> bool:
         # Code variable/reference, not a literal secret. High-confidence token
         # prefixes above still catch real values before this branch.
         return True
+    # Function calls and method chains like `clean_optional_text(os.getenv(...))`
+    # are reading code, not embedding a literal secret. The high-confidence
+    # secret patterns above (sk-..., eyJ..., BEGIN PRIVATE KEY, ...) still match
+    # real credentials anywhere in the value, so this branch only suppresses
+    # code-shaped references at the assignment site.
+    if re.search(r'[A-Za-z_][A-Za-z0-9_]*\(', v):
+        return True
+    if v.startswith('{') or v.startswith('['):
+        return True
     return False
 
 hits=[]

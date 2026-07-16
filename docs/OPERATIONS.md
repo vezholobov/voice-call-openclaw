@@ -5,7 +5,9 @@
 ```text
 /var/lib/openclaw/voice/novofon/sessions/<uuid>.json    per-call JSON
 /var/log/__ASTERISK_DIR__/full                                asterisk dialplan logs
-journalctl -u audiosocket-bridge.service               bridge logs
+journalctl -u audiosocket-bridge.service               v1 bridge logs
+journalctl -u audiosocket-bridge-elevenlabs.service    v2 ElevenLabs TTS bridge logs
+journalctl -u audiosocket-bridge-elevenlabs-agent.service v2.7 ElevenLabs Agent bridge logs
 ~/.openclaw/extensions/novofon-voice-call/dist/        plugin after install
 ```
 
@@ -59,7 +61,67 @@ docker exec <bot> openclaw plugins export novofon-voice-call \
 
 ## Roll-forward if the bridge breaks the WAV path
 
-1. Stop bridge (`systemctl stop audiosocket-bridge.service`)
-2. Curl the .env path with no body, ensure `OPENAI_API_KEY` is set
-3. Rerun `python3 bridge/test_audiosocket_bridge.py -v`
+1. Stop the active bridge (`systemctl stop audiosocket-bridge.service`, `systemctl stop audiosocket-bridge-elevenlabs.service`, or `systemctl stop audiosocket-bridge-elevenlabs-agent.service`).
+2. Check the `.env`: v1 needs `OPENAI_API_KEY`; v2 needs both `OPENAI_API_KEY` and `ELEVENLABS_API_KEY`; v2.7 needs `ELEVENLABS_AGENT_ID` and usually `ELEVENLABS_API_KEY`.
+3. Rerun `python3 bridge/test_audiosocket_bridge.py -v` for v1, `python3 bridge/test_audiosocket_bridge_elevenlabs.py -v` for v2, or `python3 bridge/test_audiosocket_bridge_elevenlabs_agent.py -v` for v2.7.
 4. Try dry-run path: a 16-byte hex UUID handshake against `127.0.0.1:8090` must produce `0x10` audio frames back. Tests cover this regression.
+
+## ElevenLabs v2 quick facts
+
+- Use `audiosocket_bridge_elevenlabs.py` when you want ElevenLabs voice quality but keep the same OpenClaw plugin/Asterisk path.
+- Recommended cheap/fast TTS model: `eleven_flash_v2_5` (0.5 character-cost multiplier; low latency).
+- `eleven_turbo_v2_5` is also cheap/fast; use it if Flash misbehaves on a voice.
+- `eleven_multilingual_v2` is higher-quality but slower and 2x the Flash character cost.
+- Native Russian male library voices require a paid ElevenLabs plan/API permission. The free test key can use the premade male `Eric` (`cjVigY5qzO86Huf0OWal`) but library voice `Egor` returned HTTP 402.
+
+## ElevenLabs v2.7 quick facts
+
+- Use `audiosocket_bridge_elevenlabs_agent.py` when you want to remove OpenAI from the bridge path entirely.
+- It connects to `wss://api.elevenlabs.io/v1/convai/conversation?agent_id=...` or obtains a signed URL for a private Agent.
+- The Agent handles ASR + text model + TTS. Runtime overrides pass the per-call prompt, `language=ru`, selected LLM, and `ELEVENLABS_VOICE_ID`.
+- Cheap/fast LLM default: `qwen3-4b`; try `qwen3-30b-a3b` or `qwen36-35b-a3b` for better Russian dialog quality.
+- The ElevenLabs Agent's Security settings must allow overrides for system prompt, first message, language, LLM, and voice ID if you want per-call customization from OpenClaw.
+
+## Inbound phone duty operations
+
+- Manage duty through `voice_call_novofon` actions `phone_duty_set`,
+  `phone_duty_get`, and `phone_duty_disable`. Use `activeUntil` for an automatic
+  cutoff after a weekend/shift. Omitting `briefing` from `phone_duty_set` uses the
+  permanent personal-secretary briefing, so the normal operator command is simply
+  “включи телефонное дежурство”.
+- Asterisk executes `/var/lib/asterisk/voice/novofon/novofon_inbound_session.sh`
+  before `Answer()`. The helper uses a three-second HTTP ceiling and fails closed.
+- Store the gateway bearer header in root-only
+  `/var/lib/asterisk/voice/novofon/control.curlrc`; do not put it in the dialplan.
+- Set `NOVOFON_CONTROL_TOKEN`, `NOVOFON_PHONE_DUTY_URL`,
+  `NOVOFON_CONSULT_URL`, `NOVOFON_BRIDGE_EVENTS_URL`, and
+  `ELEVENLABS_CONSULT_TOOL_ID` in the bridge env.
+- `consult_openclaw` is exposed only for inbound guarded sessions. The plugin
+  permits one attempt, uses a five-second ceiling, and persists the outcome in
+  `session.consult`. Outbound remains `consult.mode=off`.
+- ElevenLabs requires every runtime `tool_id` to also be attached to the Agent's
+  base prompt. The bridge checks this before each guarded inbound connection and
+  self-heals a missing attachment through the ElevenLabs Agent API. A
+  `Client tool ... not found in agent config` close event is the characteristic
+  cause of an answered-but-silent call.
+- The first inbound phrase is derived from operator forms including `Приветствие`,
+  `Представляйся`, `Первая реплика`, and `Начни`; keep the actual phrase quoted.
+- If an inbound caller hears silence for about 15–20 seconds and agent audio only
+  appears while hanging up, time the Agent GET, signed-URL GET, and WebSocket
+  handshake separately. A repeated five-second delay in every stage is DNS
+  fallback latency, not an RTP/TTS failure. On corporate/VPN hosts, do **not**
+  rewrite global DNS: isolate the bridge service with
+  `BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf`.
+  Verify from its mount namespace; combined ElevenLabs setup should be about
+  1–2 seconds rather than roughly 16 seconds.
+- Completed calls are appended to `.completion-events.jsonl`; duty enabled from
+  an OpenClaw tool session also delivers the result to that session.
+
+Verification without PSTN:
+
+```bash
+cd plugin && npm test
+cd ../bridge && python3 -m unittest discover -s . -p 'test_*.py' -v
+cd ../asterisk && python3 -m unittest test_inbound_control -v
+docker exec __ASTERISK_CONTAINER__ asterisk -rx 'dialplan show from-novofon'
+```

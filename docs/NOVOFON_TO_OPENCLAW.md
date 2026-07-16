@@ -21,7 +21,9 @@ flowchart LR
   B --> C[SIP login / employee line]
   C --> D[Asterisk PJSIP registration]
   D --> E[AudioSocket bridge]
-  E --> F[Realtime ASR+LLM+TTS]
+  E --> F{Voice engine}
+  F --> F1[OpenAI Realtime\nSTT+LLM+TTS]
+  F --> F2[OpenAI Realtime text\n+ ElevenLabs TTS]
   G[OpenClaw bot] --> H[novofon-voice-call plugin]
   H --> D
   E --> H
@@ -61,7 +63,7 @@ flowchart TB
   subgraph Audio[Audio plane]
     N1[Novofon SIP/RTP] --> A1[Asterisk PJSIP]
     A1 --> B1[AudioSocket PCM]
-    B1 --> R1[Realtime model]
+    B1 --> R1[Realtime model / ElevenLabs voice]
   end
 
   subgraph Control[Control plane]
@@ -207,17 +209,32 @@ pip install 'websockets>=11' numpy scipy
 cp bridge/audiosocket_bridge.env.example bridge/audiosocket_bridge.env
 $EDITOR bridge/audiosocket_bridge.env
 python3 bridge/test_audiosocket_bridge.py -v
+python3 bridge/test_audiosocket_bridge_elevenlabs.py -v
+python3 bridge/test_audiosocket_bridge_elevenlabs_agent.py -v
+
+# v1: OpenAI Realtime voice.
 python3 bridge/audiosocket_bridge.py --host 127.0.0.1 --port 8090
+
+# v2: OpenAI Realtime text + ElevenLabs TTS.
+python3 bridge/audiosocket_bridge_elevenlabs.py --host 127.0.0.1 --port 8090
+
+# v2.7: ElevenLabs Agent does ASR + LLM + TTS; no OpenAI bridge dependency.
+python3 bridge/audiosocket_bridge_elevenlabs_agent.py --host 127.0.0.1 --port 8090
 ```
 
 Important bridge behavior:
 
 - it waits for the AudioSocket UUID frame;
 - it reads the same UUID's session JSON created by the plugin;
-- if session JSON is missing, it uses a generic safe greeting rather than
-  leaving the human in silence;
-- it sends a realtime model `response.create` immediately, before first inbound
-  human PCM, so the bot can greet first.
+- v1/v2 keep the legacy generic fallback if session JSON is missing;
+- v2.7 inbound calls require a pre-created active phone-duty session and fail closed instead of inventing an identity;
+- v1 sends an OpenAI Realtime `response.create` immediately, before first inbound
+  human PCM, so the bot can greet first;
+- v2 sends Realtime `response.create` in text mode, then streams that text
+  through ElevenLabs TTS (`eleven_flash_v2_5` by default).
+- v2.7 sends `conversation_initiation_client_data` to ElevenLabs Agent
+  immediately after UUID; ElevenLabs then handles ASR, the LLM, and TTS in one
+  Agent WebSocket session.
 
 ## 8. Install AMI relay
 
@@ -273,7 +290,7 @@ Expected chain:
 3. Plugin sends AMI `Originate`.
 4. Asterisk places SIP call.
 5. On answer, Asterisk connects `AudioSocket(callId,127.0.0.1:8090)`.
-6. Bridge starts realtime session, speaks greeting, records transcript/result.
+6. Bridge starts the selected realtime session, speaks greeting, records transcript/result.
 7. Bot calls `get_status` and receives JSON result.
 
 ## 11. Installing the same stack for other bots
@@ -339,7 +356,7 @@ Main reasons for this standalone route:
 ```bash
 ./scripts/scan-secrets.sh .
 cd plugin && npm test
-cd ../bridge && python test_audiosocket_bridge.py -v
+cd ../bridge && python test_audiosocket_bridge.py -v && python test_audiosocket_bridge_elevenlabs.py -v
 cd ../asterisk && docker compose config -q
 ```
 

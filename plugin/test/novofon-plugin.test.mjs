@@ -24,18 +24,44 @@ const FULL_OPENCLAW_CONFIG = {
 
 function makeApi(pluginConfig, overrides = {}) {
   let registeredTool = null;
+  let registeredToolOpts = null;
+  const registeredHttpRoutes = [];
   const api = {
     id: "novofon-voice-call",
     config: FULL_OPENCLAW_CONFIG,
     pluginConfig,
     logger: { info() {}, warn() {}, error() {}, debug() {} },
-    registerTool(tool) {
+    registerTool(tool, opts) {
       registeredTool = tool;
+      registeredToolOpts = opts;
+    },
+    registerHttpRoute(route) {
+      registeredHttpRoutes.push(route);
     },
     onShutdown() {},
     ...overrides,
   };
-  return { api, get registeredTool() { return registeredTool; } };
+  return {
+    api,
+    get registeredTool() {
+      return typeof registeredTool === "function"
+        ? registeredTool({ sessionKey: "agent:main:test-session", runId: "run-test" })
+        : registeredTool;
+    },
+    get rawRegisteredTool() { return registeredTool; },
+    get registeredToolOpts() { return registeredToolOpts; },
+    get registeredHttpRoute() {
+      // Back-compat: last registered route.
+      return registeredHttpRoutes[registeredHttpRoutes.length - 1] ?? null;
+    },
+    get registeredHttpRoutes() { return registeredHttpRoutes; },
+    // Pick a route by exact path. After the GREEN pass, multiple HTTP routes
+    // are registered; tests that previously assumed "last route wins" must
+    // name the route they want explicitly.
+    routeForPath(path) {
+      return registeredHttpRoutes.find((r) => r.path === path) ?? null;
+    },
+  };
 }
 
 test("register reads api.pluginConfig, not the full OpenClaw config", async () => {
@@ -127,17 +153,18 @@ test("status action returns saved session result and transcript", async () => {
   const callId = "44444444-4444-4444-8444-444444444444";
   await writeCallSession(tmp, {
     callId,
-    to: "+15550100000",
-    from: "+15550100000",
+    to: "+15551230000",
+    from: "+15551230000",
     task: "Узнать статус доставки заказа",
     status: "completed",
     createdAt: "2026-07-11T05:00:00.000Z",
+    providerCallId: "PJSIP/+15551230000@novofon-out",
     transcript: [{ speaker: "callee", text: "Заказ приедет после 18:00", at: "2026-07-11T05:01:00.000Z" }],
     result: { success: true, summary: "Доставка будет после 18:00" },
   });
   const harness = makeApi({
     enabled: true,
-    fromNumber: "+15550100000",
+    fromNumber: "+15551230000",
     sessionDir: tmp,
     novofon: { asteriskAmiSecret: "dummy-secret" },
   });
@@ -149,6 +176,147 @@ test("status action returns saved session result and transcript", async () => {
   assert.equal(response.details.session.result.summary, "Доставка будет после 18:00");
   assert.equal(response.details.session.transcript[0].text, "Заказ приедет после 18:00");
 });
+
+test("wait_for_result action waits until the bridge writes a terminal session", async () => {
+  const { default: register } = await import("../dist/index.js");
+  const { writeCallSession } = await import("../dist/session-store.js");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "77777777-7777-4777-8777-777777777777";
+  await writeCallSession(tmp, {
+    callId,
+    to: "+15551230000",
+    from: "+15551230000",
+    task: "Уточнить бронь",
+    status: "active",
+    createdAt: "2026-07-13T08:00:00.000Z",
+  });
+  const harness = makeApi({
+    enabled: true,
+    fromNumber: "+15551230000",
+    sessionDir: tmp,
+    novofon: { asteriskAmiSecret: "dummy-secret" },
+  });
+  register(harness.api);
+
+  const waiting = harness.registeredTool.execute("tool-call-wait", {
+    action: "wait_for_result",
+    callId,
+    timeoutSeconds: 1,
+    pollIntervalMs: 10,
+  });
+  setTimeout(() => {
+    void writeCallSession(tmp, {
+      callId,
+      to: "+15551230000",
+      from: "+15551230000",
+      task: "Уточнить бронь",
+      status: "completed",
+      createdAt: "2026-07-13T08:00:00.000Z",
+      transcript: [{ speaker: "callee", text: "Бронь подтверждена", at: "2026-07-13T08:02:00.000Z" }],
+      result: { success: true, summary: "Бронь подтверждена" },
+    });
+  }, 30);
+
+  const response = await waiting;
+
+  assert.equal(response.details.terminal, true);
+  assert.equal(response.details.session.status, "completed");
+  assert.equal(response.details.session.result.summary, "Бронь подтверждена");
+});
+
+test("completion delivery enqueues a next-turn injection for the originating OpenClaw session", async () => {
+  const { deliverCallCompletion } = await import("../dist/index.js");
+  const { writeCallSession, readCallSession } = await import("../dist/session-store.js");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "88888888-8888-4888-8888-888888888888";
+  const session = {
+    callId,
+    to: "+15551230000",
+    from: "+15551230000",
+    task: "Подтвердить бронь",
+    status: "completed",
+    createdAt: "2026-07-13T08:10:00.000Z",
+    transcript: [{ speaker: "callee", text: "Да, подтверждаем", at: "2026-07-13T08:12:00.000Z" }],
+    result: { success: true, summary: "Гостиница подтвердила бронь" },
+    delivery: { sessionKey: "agent:main:test-session", runId: "run-test", registeredAt: "2026-07-13T08:10:00.000Z" },
+  };
+  await writeCallSession(tmp, session);
+  let capturedInjection = null;
+  const fakeApi = {
+    session: {
+      workflow: {
+        enqueueNextTurnInjection: async (injection) => {
+          capturedInjection = injection;
+          return { enqueued: true, id: "inj-1", sessionKey: injection.sessionKey };
+        },
+      },
+    },
+    logger: { info() {}, warn() {}, error() {} },
+  };
+
+  const result = await deliverCallCompletion(fakeApi, { sessionDir: tmp }, session, "test");
+  const patched = await readCallSession(tmp, callId);
+
+  assert.equal(result.enqueued, true);
+  assert.equal(capturedInjection.sessionKey, "agent:main:test-session");
+  assert.match(capturedInjection.text, /Гостиница подтвердила бронь/);
+  assert.equal(patched.delivery.nextTurnInjection.enqueued, true);
+  assert.equal(patched.delivery.nextTurnInjection.id, "inj-1");
+});
+
+test("bridge-events HTTP route records completion and queues delivery", async () => {
+  const { default: register } = await import("../dist/index.js");
+  const { writeCallSession, readCallSession } = await import("../dist/session-store.js");
+  const { Readable, Writable } = await import("node:stream");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "99999999-9999-4999-8999-999999999999";
+  await writeCallSession(tmp, {
+    callId,
+    to: "+15551230000",
+    from: "+15551230000",
+    task: "Получить подтверждение",
+    status: "completed",
+    createdAt: "2026-07-13T08:20:00.000Z",
+    result: { success: true, summary: "Подтверждение получено" },
+    delivery: { sessionKey: "agent:main:test-session", registeredAt: "2026-07-13T08:20:00.000Z" },
+  });
+  const injections = [];
+  const harness = makeApi(
+    { enabled: true, fromNumber: "+15551230000", sessionDir: tmp, novofon: { asteriskAmiSecret: "dummy-secret" } },
+    {
+      session: { workflow: { enqueueNextTurnInjection: async (injection) => {
+        injections.push(injection);
+        return { enqueued: true, id: "inj-route", sessionKey: injection.sessionKey };
+      } } },
+    },
+  );
+  register(harness.api);
+
+  const body = JSON.stringify({ callId, status: "completed" });
+  const req = Readable.from([body]);
+  req.method = "POST";
+  req.url = "/voice/bridge-events";
+  req.headers = { host: "localhost" };
+  let statusCode = 0;
+  let responseBody = "";
+  const res = new Writable({
+    write(chunk, _encoding, callback) { responseBody += chunk.toString(); callback(); },
+  });
+  res.writeHead = (code, headers) => { statusCode = code; res.headers = headers; return res; };
+  res.end = (chunk) => { if (chunk) responseBody += chunk.toString(); res.emit("finish"); };
+
+  const bridgeRoute = harness.routeForPath("/voice/bridge-events");
+  assert.ok(bridgeRoute, "plugin must register /voice/bridge-events route");
+  const handled = await bridgeRoute.handler(req, res);
+  const patched = await readCallSession(tmp, callId);
+
+  assert.equal(handled, true);
+  assert.equal(statusCode, 200);
+  assert.match(responseBody, /"ok"\s*:\s*true/);
+  assert.equal(injections.length, 1);
+  assert.equal(patched.delivery.nextTurnInjection.id, "inj-route");
+});
+
 
 test("provider resolves AMI Response frames for Login and Originate", async () => {
   const { NovofonProvider } = await import("../dist/provider.js");
