@@ -1,0 +1,26 @@
+[Unit]
+Description=Asterisk AudioSocket OpenAI Realtime + GenVoice TTS bridge v2
+After=network-online.target docker.service asterisk-ami-relay.service
+Wants=network-online.target
+Conflicts=audiosocket-bridge.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/user/asterisk
+EnvironmentFile=/home/user/asterisk/audiosocket_bridge.env
+EnvironmentFile=/home/user/asterisk/genvoice.env
+Environment=TTS_PROVIDER=genvoice
+ExecStart=/home/user/.hermes/hermes-agent/venv/bin/python3 /home/user/asterisk/audiosocket_bridge_elevenlabs.py --host 127.0.0.1 --port 8090
+Restart=always
+RestartSec=3
+User=user
+Group=user
+NoNewPrivileges=true
+PrivateTmp=true
+StandardOutput=journal
+StandardError=journal
+# Keep the same service-local split-DNS protection as production v2.7.
+BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf
+
+[Install]
+WantedBy=multi-user.target

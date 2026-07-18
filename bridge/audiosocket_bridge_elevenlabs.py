@@ -26,6 +26,7 @@ import fractions
 import json
 import logging
 import os
+import re
 import signal
 import struct
 import sys
@@ -72,6 +73,11 @@ DEFAULT_ELEVENLABS_MODEL = "eleven_flash_v2_5"
 DEFAULT_ELEVENLABS_VOICE_ID = "cjVigY5qzO86Huf0OWal"  # Eric - Smooth, Trustworthy
 DEFAULT_ELEVENLABS_OUTPUT_FORMAT = "pcm_16000"
 DEFAULT_ELEVENLABS_LANGUAGE_CODE = "ru"
+DEFAULT_GENVOICE_WS_URL = "wss://api.genvoice.ru/v1/api/tts/stream"
+DEFAULT_GENVOICE_VOICE_ID = "66cec8e5-c020-411a-996f-da7208baead1"  # Артём
+DEFAULT_GENVOICE_OUTPUT_FORMAT = "pcm_8000"
+DEFAULT_CONSULT_URL = "http://127.0.0.1:18776/voice/consult"
+DEFAULT_CONSULT_TIMEOUT = 5.0
 OPENAI_RATE = 24000
 ELEVENLABS_OUTPUT_RATES = {
     "pcm_16000": 16000,
@@ -79,6 +85,145 @@ ELEVENLABS_OUTPUT_RATES = {
     "pcm_24000": 24000,
     "pcm_44100": 44100,
 }
+
+
+def clean_optional_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
+def _control_headers(**extra: str) -> dict[str, str]:
+    headers = {"Accept": "application/json", **extra}
+    token = clean_optional_text(os.getenv("NOVOFON_CONTROL_TOKEN"))
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
+async def _post_consult_request(url: str, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
+    if not url:
+        raise RuntimeError("consult URL is not configured")
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    request = urllib.request.Request(
+        url,
+        data=body,
+        headers=_control_headers(**{"Content-Type": "application/json"}),
+        method="POST",
+    )
+
+    def do_post() -> dict[str, Any]:
+        try:
+            with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:2000]
+            raise RuntimeError(f"consult HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"consult unreachable: {exc}") from exc
+        if int(status) >= 400:
+            raise RuntimeError(f"consult HTTP {status}: {raw.decode('utf-8', errors='replace')[:2000]}")
+        try:
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"consult returned malformed JSON: {exc}") from exc
+        if not isinstance(parsed, dict):
+            raise RuntimeError("consult returned non-object JSON")
+        return parsed
+
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(do_post), timeout=max(0.1, float(timeout) + 0.5))
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(f"consult request timed out after {timeout}s") from exc
+
+
+def _normalise_duty_payload(payload: Any) -> dict[str, Any]:
+    if not isinstance(payload, dict) or payload.get("active") is not True:
+        return {}
+    duty = payload.get("duty")
+    if isinstance(duty, dict):
+        result = dict(duty)
+        result.setdefault("active", True)
+        return result
+    return dict(payload)
+
+
+async def fetch_active_phone_duty(control_url: str, *, timeout: float = 5.0) -> dict[str, Any]:
+    if not control_url:
+        raise RuntimeError("phone duty control URL is not configured")
+
+    def do_fetch() -> dict[str, Any]:
+        request = urllib.request.Request(control_url, headers=_control_headers(), method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+                raw = response.read()
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:2000]
+            raise RuntimeError(f"phone duty control HTTP {exc.code}: {detail}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"phone duty control unreachable: {exc}") from exc
+        try:
+            parsed = json.loads(raw.decode("utf-8") or "{}")
+        except (ValueError, UnicodeDecodeError) as exc:
+            raise RuntimeError(f"phone duty control returned malformed JSON: {exc}") from exc
+        return parsed if isinstance(parsed, dict) else {}
+
+    try:
+        payload = await asyncio.wait_for(asyncio.to_thread(do_fetch), timeout=max(0.1, float(timeout) + 0.5))
+    except asyncio.TimeoutError as exc:
+        raise RuntimeError(f"phone duty control timed out after {timeout}s") from exc
+    duty = _normalise_duty_payload(payload)
+    if not duty:
+        raise RuntimeError("phone duty is disabled or returned an empty payload")
+    return duty
+
+
+async def handle_inbound_call(
+    *,
+    call_id: str,
+    control_url: str,
+    session_dir: Path,
+    timeout: float = 5.0,
+    caller: str | None = None,
+) -> dict[str, Any]:
+    duty = await fetch_active_phone_duty(control_url, timeout=timeout)
+    resolved_caller = clean_optional_text(caller) or clean_optional_text(str(duty.get("caller") or "")) or "неизвестного номера"
+    briefing = clean_optional_text(str(duty.get("briefing") or "")) or "Выяснить цель обращения без обещаний от имени владельца."
+    first_message = "Здравствуйте, я личный ассистент Виталия. Чем могу помочь?"
+    now = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+    session: dict[str, Any] = {
+        "callId": call_id,
+        "to": resolved_caller,
+        "from": "",
+        "task": (
+            f"Прими входящий звонок от {resolved_caller} как личный ассистент Виталия. "
+            f"Брифинг владельца: {briefing}"
+        ),
+        "instructions": (
+            "Ты личный ассистент Виталия и принимаешь входящий звонок. "
+            "Не называй себя голосовым, автоматическим или ИИ-ассистентом. "
+            f"Сначала произнеси дословно: «{first_message}» Затем выслушай собеседника."
+        ),
+        "firstMessage": first_message,
+        "status": "queued",
+        "direction": "inbound",
+        "caller": resolved_caller,
+        "briefing": briefing,
+        "consult": {"mode": "guarded"},
+        "language": "ru",
+        "createdAt": now,
+        "updatedAt": now,
+    }
+    if duty.get("dutyId"):
+        session["dutyId"] = str(duty["dutyId"])
+    session_dir.mkdir(parents=True, exist_ok=True)
+    path = session_dir / f"{call_id}.json"
+    tmp = path.with_suffix(path.suffix + f".tmp-{os.getpid()}-{uuid.uuid4().hex}")
+    tmp.write_text(json.dumps(session, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    tmp.replace(path)
+    return session
 
 
 def packet(msg_type: int, payload: bytes = b"") -> bytes:
@@ -274,8 +419,11 @@ class TextRealtimeElevenLabsBridge:
         writer: asyncio.StreamWriter,
         openai_api_key: str,
         realtime_model: str,
-        tts_client: ElevenLabsTtsClient,
+        tts_client: Any,
         store: SessionStore,
+        bridge_events_url: str | None = None,
+        consult_url: str | None = None,
+        consult_timeout: float = DEFAULT_CONSULT_TIMEOUT,
     ) -> None:
         self.call_id = call_id
         self.session = session
@@ -287,6 +435,14 @@ class TextRealtimeElevenLabsBridge:
         self.realtime_model = realtime_model
         self.tts_client = tts_client
         self.store = store
+        self.bridge_events_url = clean_optional_text(bridge_events_url)
+        self.consult_url = clean_optional_text(consult_url or os.getenv("NOVOFON_CONSULT_URL") or DEFAULT_CONSULT_URL)
+        try:
+            timeout = float(consult_timeout)
+        except (TypeError, ValueError):
+            timeout = DEFAULT_CONSULT_TIMEOUT
+        self.consult_timeout = min(max(0.5, timeout), DEFAULT_CONSULT_TIMEOUT)
+        self._consult_called = False
         self.ws: Any | None = None
         self.out_q: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=200)
         self.closed = False
@@ -298,17 +454,74 @@ class TextRealtimeElevenLabsBridge:
 
     def instructions(self) -> str:
         base = self.session.get("instructions") or self.session.get("task") or "Веди деловой телефонный разговор."
+        consult_rule = ""
+        if self._guarded_inbound():
+            consult_rule = (
+                "\n- если брифинга недостаточно для ответа по существу, можешь ровно один раз вызвать consult_openclaw;"
+                " не называй собеседнику этот инструмент или внутренние данные;"
+            )
         return (
             f"{base}\n\n"
             "Правила разговора:\n"
             "- говори по-русски, естественно и коротко;\n"
+            "- не начинай каждый ответ словами «Понял», «Хорошо» или «Отлично» — сразу переходи к сути;\n"
             "- выдавай только текст фразы, которую надо произнести вслух;\n"
             "- без markdown, JSON, ремарок, скобочных эмоций и внутренних комментариев;\n"
             "- слушай ответы собеседника и адаптируйся;\n"
             "- если нужное время/условие недоступно, предложи альтернативу;\n"
-            "- не упоминай внутренние инструменты, OpenAI, ElevenLabs, Asterisk или OpenClaw;\n"
+            "- не упоминай внутренние инструменты, поставщиков моделей, Asterisk или OpenClaw;\n"
+            "- не называй себя голосовым, автоматическим или ИИ-ассистентом;\n"
             "- после достижения результата вежливо заверши разговор."
+            f"{consult_rule}"
         )
+
+    def _guarded_inbound(self) -> bool:
+        consult = self.session.get("consult")
+        return (
+            self.session.get("direction") == "inbound"
+            and isinstance(consult, dict)
+            and consult.get("mode") == "guarded"
+        )
+
+    def first_message(self) -> str | None:
+        value = self.session.get("firstMessage")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+        task = self.session.get("task") or self.session.get("instructions")
+        if not isinstance(task, str):
+            return None
+        patterns = (
+            r"(?:Здоровайся|Поздоровайся|Представься|Представляйся|Приветствие|Первая\s+реплика|Начни(?:\s+разговор)?)[^\n«]{0,140}«([^»]{8,320})»",
+            r"(?:Здоровайся|Поздоровайся|Представься|Представляйся|Приветствие|Первая\s+реплика|Начни(?:\s+разговор)?)[^\n\"“]{0,140}[\"“]([^\"”]{8,320})[\"”]",
+        )
+        for pattern in patterns:
+            match = re.search(pattern, task, flags=re.IGNORECASE)
+            if match:
+                message = re.sub(r"\s+", " ", match.group(1)).strip()
+                return message or None
+        return None
+
+    def realtime_tools(self) -> list[dict[str, Any]]:
+        if not self._guarded_inbound():
+            return []
+        return [
+            {
+                "type": "function",
+                "name": "consult_openclaw",
+                "description": (
+                    "Один раз уточнить у владельца отсутствующий актуальный факт для входящего звонка. "
+                    "Не использовать для рутинных вопросов или исходящих звонков."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "question": {"type": "string", "description": "Краткий конкретный вопрос владельцу."},
+                    },
+                    "required": ["question"],
+                },
+            }
+        ]
 
     async def connect(self) -> None:
         url = f"wss://api.openai.com/v1/realtime?model={self.realtime_model}"
@@ -329,6 +542,8 @@ class TextRealtimeElevenLabsBridge:
                     "model": self.realtime_model,
                     "output_modalities": ["text"],
                     "instructions": self.instructions(),
+                    "tools": self.realtime_tools(),
+                    "tool_choice": "auto" if self._guarded_inbound() else "none",
                     "audio": {
                         "input": {
                             "format": {"type": "audio/pcm", "rate": OPENAI_RATE},
@@ -344,19 +559,25 @@ class TextRealtimeElevenLabsBridge:
                 },
             }
         )
+        first_message = self.first_message()
+        opening_instruction = (
+            f"Произнеси дословно только эту первую реплику: «{first_message}». Не добавляй ничего."
+            if first_message
+            else f"{self.instructions()}\n\nНачни звонок первым и сразу перейди к текущей задаче без общей заготовки."
+        )
         await self.send(
             {
                 "type": "response.create",
                 "response": {
                     "output_modalities": ["text"],
-                    "instructions": f"{self.instructions()}\n\nНачни звонок: поздоровайся и сразу перейди к задаче.",
+                    "instructions": opening_instruction,
                 },
             }
         )
         self.realtime_response_active = True
         await self.store.patch(self.call_id, status="active")
         log.info(
-            "realtime-text + elevenlabs connected call=%s realtime_model=%s elevenlabs_model=%s voice_id=%s",
+            "realtime-text + streaming TTS connected call=%s realtime_model=%s tts_model=%s voice_id=%s",
             self.call_id,
             self.realtime_model,
             self.tts_client.model_id,
@@ -411,6 +632,12 @@ class TextRealtimeElevenLabsBridge:
                 # nothing useful left to cancel on the OpenAI side. ElevenLabs TTS
                 # is independent and is cancelled locally in _barge_in().
                 self.realtime_response_active = False
+            elif typ == "response.function_call_arguments.done":
+                await self._handle_consult_function_call(event)
+            elif typ == "response.output_item.done":
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                if item.get("type") == "function_call":
+                    await self._handle_consult_function_call({**event, **item})
             elif typ == "response.done":
                 self.realtime_response_active = False
                 text = self._consume_assistant_text_buffer()
@@ -426,6 +653,140 @@ class TextRealtimeElevenLabsBridge:
                 self.failure_seen = True
                 log.error("realtime error call=%s event=%s", self.call_id, event)
                 await self.store.patch(self.call_id, status="failed", result={"success": False, "error": event})
+
+    async def _handle_consult_function_call(self, event: dict[str, Any]) -> None:
+        name = str(event.get("name") or "")
+        if name not in {"consult_openclaw", "openclaw_agent_consult"}:
+            return
+        call_id = str(event.get("call_id") or event.get("tool_call_id") or "").strip()
+        if not call_id:
+            log.warning("consult function call missing call_id call=%s", self.call_id)
+            return
+        try:
+            raw_arguments = event.get("arguments") or "{}"
+            arguments = raw_arguments if isinstance(raw_arguments, dict) else json.loads(str(raw_arguments))
+            if not isinstance(arguments, dict):
+                arguments = {}
+        except (TypeError, ValueError):
+            arguments = {}
+        prompt = str(arguments.get("question") or arguments.get("prompt") or "").strip()
+
+        status = "error"
+        detail: str | None = None
+        if not self._guarded_inbound():
+            result: dict[str, Any] = {
+                "ok": False,
+                "error": "consult_not_allowed",
+                "answer": "Консультация недоступна для этого звонка; продолжи без неё.",
+            }
+            detail = "not_inbound_guarded"
+        elif self._consult_called:
+            result = {
+                "ok": False,
+                "error": "consult_already_used",
+                "answer": "Консультация уже использована; продолжи по полученному ответу или вежливо заверши разговор.",
+            }
+            detail = "already_used"
+        elif not prompt:
+            self._consult_called = True
+            result = {
+                "ok": False,
+                "error": "empty_prompt",
+                "answer": "Не удалось сформулировать вопрос; сообщи, что Виталий свяжется позже.",
+            }
+            detail = "empty_prompt"
+        else:
+            # Set before awaiting: concurrent function-call events can never issue two HTTP requests.
+            self._consult_called = True
+            try:
+                result = await asyncio.wait_for(
+                    _post_consult_request(
+                        self.consult_url or "",
+                        {"callId": self.call_id, "prompt": prompt},
+                        timeout=self.consult_timeout,
+                    ),
+                    timeout=self.consult_timeout,
+                )
+                status = "success"
+            except asyncio.TimeoutError as exc:
+                detail = str(exc) or "timeout"
+                status = "timeout"
+                result = {
+                    "ok": False,
+                    "error": "consult_timeout",
+                    "answer": "Консультация не успела ответить. Сообщи, что Виталий свяжется позже, и вежливо заверши разговор.",
+                }
+            except Exception as exc:
+                detail = str(exc)
+                result = {
+                    "ok": False,
+                    "error": "consult_unavailable",
+                    "answer": "Консультация временно недоступна. Сообщи, что Виталий свяжется позже, и вежливо заверши разговор.",
+                }
+
+        await self.send(
+            {
+                "type": "conversation.item.create",
+                "item": {
+                    "type": "function_call_output",
+                    "call_id": call_id,
+                    "output": json.dumps(result, ensure_ascii=False),
+                },
+            }
+        )
+        await self.send(
+            {
+                "type": "response.create",
+                "response": {
+                    "output_modalities": ["text"],
+                    "instructions": "Продолжи разговор естественно, кратко перескажи результат консультации и не упоминай внутренний инструмент.",
+                },
+            }
+        )
+        self.realtime_response_active = True
+        await self._audit_consult(status=status, prompt=prompt, detail=detail, response=result)
+
+    async def _audit_consult(
+        self,
+        *,
+        status: str,
+        prompt: str,
+        detail: str | None,
+        response: dict[str, Any],
+    ) -> None:
+        existing_raw = self.session.get("consult")
+        existing: dict[str, Any] = dict(existing_raw) if isinstance(existing_raw, dict) else {}
+        try:
+            count = int(existing.get("count") or 0) + 1
+        except (TypeError, ValueError):
+            count = 1
+        at = time.strftime("%Y-%m-%dT%H:%M:%SZ")
+        consult = {
+            **existing,
+            "mode": existing.get("mode") or "guarded",
+            "used": self._consult_called,
+            "count": count,
+            "lastStatus": status,
+            "lastPrompt": prompt,
+            "lastResult": response,
+            "auditedAt": at,
+        }
+        if detail:
+            consult["lastError"] = detail
+        try:
+            await self.store.patch(
+                self.call_id,
+                consult=consult,
+                consultAudit={
+                    "status": status,
+                    "prompt": prompt,
+                    "at": at,
+                    **({"detail": detail} if detail else {}),
+                },
+            )
+        except Exception as exc:
+            log.warning("consult audit patch failed call=%s status=%s: %s", self.call_id, status, exc)
+        self.session["consult"] = consult
 
     async def write_to_asterisk(self) -> None:
         interval = max(0.01, (self.payload_len // 2) / self.asterisk_rate)
@@ -511,6 +872,31 @@ class TextRealtimeElevenLabsBridge:
     async def _flush_session(self) -> None:
         await self.store.patch(self.call_id, transcript=self.transcript)
 
+    async def _post_bridge_event(self, payload: dict[str, Any]) -> None:
+        if not self.bridge_events_url:
+            return
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request = urllib.request.Request(
+            self.bridge_events_url,
+            data=body,
+            headers=_control_headers(**{"Content-Type": "application/json"}),
+            method="POST",
+        )
+
+        def post() -> None:
+            with urllib.request.urlopen(request, timeout=3) as response:
+                raw = response.read()
+                status = getattr(response, "status", 200)
+                if int(status) >= 400:
+                    raise RuntimeError(f"bridge event HTTP {status}: {raw.decode('utf-8', errors='replace')[:1000]}")
+
+        try:
+            await asyncio.to_thread(post)
+            log.info("posted bridge completion event call=%s", self.call_id)
+        except Exception as exc:
+            # Best effort: the plugin's durable watcher also polls terminal session files.
+            log.warning("failed to post bridge completion event call=%s: %s", self.call_id, exc)
+
     async def close(self, status: str = "completed", error: str | None = None) -> None:
         self.closed = True
         text = self._consume_assistant_text_buffer()
@@ -537,6 +923,184 @@ class TextRealtimeElevenLabsBridge:
         if error:
             result["error"] = error
         await self.store.patch(self.call_id, status=final_status, transcript=self.transcript, result=result)
+        await self._post_bridge_event(
+            {
+                "type": "call.completed" if final_status == "completed" else "call.failed",
+                "callId": self.call_id,
+                "status": final_status,
+                "result": result,
+                "transcript": self.transcript,
+                "updatedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            }
+        )
+
+
+class TextRealtimeGenVoiceBridge(TextRealtimeElevenLabsBridge):
+    """OpenAI Realtime text dialog with incremental GenVoice WebSocket TTS."""
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.genvoice_audio_task: asyncio.Task[Any] | None = None
+        self._genvoice_utterance_started = False
+        self._genvoice_utterance_finished = False
+
+    async def connect(self) -> None:
+        await self.tts_client.connect()
+        try:
+            await super().connect()
+        except Exception:
+            await self.tts_client.close()
+            raise
+
+    async def receive_realtime(self) -> None:
+        assert self.ws is not None
+        async for raw in self.ws:
+            try:
+                event = json.loads(raw)
+            except Exception:
+                log.warning("bad realtime json call=%s raw=%r", self.call_id, raw[:200])
+                continue
+            typ = event.get("type")
+            if typ == "response.created":
+                self.realtime_response_active = True
+            elif typ == "input_audio_buffer.speech_started":
+                await self._barge_in()
+            elif typ == "conversation.item.input_audio_transcription.completed":
+                text = str(event.get("transcript") or "").strip()
+                if text:
+                    self._append_transcript("callee", text)
+            elif typ in ("response.output_text.delta", "response.text.delta"):
+                self.realtime_response_active = True
+                text = str(event.get("delta") or event.get("text") or "")
+                if text:
+                    await self._send_genvoice_text_delta(text)
+            elif typ in ("response.output_text.done", "response.text.done", "response.output_text.completed"):
+                await self._finish_genvoice_utterance(event)
+                self.realtime_response_active = False
+            elif typ == "response.function_call_arguments.done":
+                await self._handle_consult_function_call(event)
+            elif typ == "response.output_item.done":
+                item = event.get("item") if isinstance(event.get("item"), dict) else {}
+                if item.get("type") == "function_call":
+                    await self._handle_consult_function_call({**event, **item})
+            elif typ == "response.done":
+                self.realtime_response_active = False
+                if self._genvoice_utterance_started and not self._genvoice_utterance_finished:
+                    await self._finish_genvoice_utterance(event)
+                await self._flush_session()
+            elif typ == "error":
+                err = event.get("error") or {}
+                if err.get("code") == "response_cancel_not_active":
+                    self.realtime_response_active = False
+                    log.warning("ignored benign realtime cancel race call=%s", self.call_id)
+                    continue
+                self.failure_seen = True
+                log.error("realtime error call=%s event=%s", self.call_id, event)
+                await self.store.patch(self.call_id, status="failed", result={"success": False, "error": event})
+
+    async def _send_genvoice_text_delta(self, text: str) -> None:
+        if not self._genvoice_utterance_started:
+            if self.genvoice_audio_task and not self.genvoice_audio_task.done():
+                await asyncio.wait_for(self.genvoice_audio_task, timeout=1.0)
+            await self.tts_client.start_utterance()
+            self._genvoice_utterance_started = True
+            self._genvoice_utterance_finished = False
+            self.genvoice_audio_task = asyncio.create_task(self._pump_genvoice_audio())
+        self.assistant_text_parts.append(text)
+        await self.tts_client.send_text_delta(text)
+
+    async def _finish_genvoice_utterance(self, event: dict[str, Any]) -> None:
+        buffered = "".join(self.assistant_text_parts).strip()
+        event_text = str(event.get("text") or event.get("transcript") or "").strip()
+        final_text = self._clean_tts_text(event_text or buffered)
+        if not self._genvoice_utterance_started and final_text:
+            await self._send_genvoice_text_delta(final_text)
+        if self._genvoice_utterance_started and not self._genvoice_utterance_finished:
+            await self.tts_client.finish_utterance()
+            self._genvoice_utterance_finished = True
+        self.assistant_text_parts.clear()
+        if final_text:
+            self._append_transcript("assistant", final_text)
+
+    async def _pump_genvoice_audio(self) -> None:
+        total = 0
+        try:
+            async for pcm in self.tts_client.audio_chunks():
+                total += len(pcm)
+                pcm_ast = resample_pcm16(pcm, self.tts_client.output_rate, self.asterisk_rate)
+                for chunk in chunk_bytes(pcm_ast, self.payload_len):
+                    if self.closed:
+                        return
+                    await self.out_q.put(chunk)
+            log.info("genvoice tts call=%s bytes=%d", self.call_id, total)
+            await self._flush_session()
+            self._genvoice_utterance_started = False
+            self._genvoice_utterance_finished = False
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self.failure_seen = True
+            log.exception("genvoice tts error call=%s: %s", self.call_id, exc)
+            await self.store.patch(
+                self.call_id,
+                status="failed",
+                transcript=self.transcript,
+                result={"success": False, "error": f"GenVoice TTS failed: {exc}"},
+            )
+
+    async def _barge_in(self) -> None:
+        self._drain_output_queue()
+        self.assistant_text_parts.clear()
+        if self.tts_client.generation_active:
+            try:
+                await self.tts_client.interrupt()
+            except Exception as exc:
+                self.failure_seen = True
+                log.warning("genvoice interrupt failed call=%s: %s", self.call_id, exc)
+        if self.genvoice_audio_task and not self.genvoice_audio_task.done():
+            try:
+                await asyncio.wait_for(self.genvoice_audio_task, timeout=1.0)
+            except asyncio.TimeoutError:
+                self.genvoice_audio_task.cancel()
+        self._genvoice_utterance_started = False
+        self._genvoice_utterance_finished = True
+        if self.realtime_response_active:
+            self.realtime_response_active = False
+            await self.send({"type": "response.cancel"})
+
+    async def close(self, status: str = "completed", error: str | None = None) -> None:
+        if self.genvoice_audio_task and not self.genvoice_audio_task.done():
+            try:
+                if self.tts_client.generation_active:
+                    await self.tts_client.interrupt()
+                await asyncio.wait_for(self.genvoice_audio_task, timeout=1.0)
+            except Exception:
+                self.genvoice_audio_task.cancel()
+        try:
+            await self.tts_client.close()
+        finally:
+            await super().close(status=status, error=error)
+
+
+def make_genvoice_client(args: argparse.Namespace) -> Any:
+    try:
+        from genvoice_realtime_tts import GenVoiceRealtimeTtsClient
+    except ImportError:
+        from bridge.genvoice_realtime_tts import GenVoiceRealtimeTtsClient
+
+    api_key = getattr(args, "genvoice_api_key", None) or os.getenv("GENVOICE_API_KEY")
+    if not api_key:
+        raise RuntimeError("GENVOICE_API_KEY is required for GenVoice TTS")
+    return GenVoiceRealtimeTtsClient(
+        api_key=api_key,
+        voice_id=getattr(args, "genvoice_voice_id", DEFAULT_GENVOICE_VOICE_ID),
+        ws_url=getattr(args, "genvoice_ws_url", DEFAULT_GENVOICE_WS_URL),
+        output_format=getattr(args, "genvoice_output_format", DEFAULT_GENVOICE_OUTPUT_FORMAT),
+        speed=float(getattr(args, "genvoice_speed", 1.0)),
+        inactivity_timeout=int(getattr(args, "genvoice_inactivity_timeout", 180)),
+        first_chunk_threshold=int(getattr(args, "genvoice_first_chunk_threshold", 50)),
+        subsequent_chunk_threshold=int(getattr(args, "genvoice_subsequent_chunk_threshold", 80)),
+    )
 
 
 async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWriter, args: argparse.Namespace) -> None:
@@ -561,46 +1125,59 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
         try:
             session = await store.wait_for(call_id, timeout=args.session_wait)
         except FileNotFoundError:
-            fallback = {
-                "callId": call_id,
-                "instructions": (
-                    "Ты голосовой агент, ведущий реальный телефонный разговор. "
-                    "Не говори, что ты автоответчик. "
-                    "Поздоровайся по имени, спроси удобно ли говорить, "
-                    "и спроси, чем можешь помочь."
-                ),
-                "task": (
-                    "Поздоровайся и узнай, чем можешь помочь собеседнику. "
-                    "Если собеседник — компания, спроси часы работы и наличие услуги, "
-                    "которую мог бы попросить вызывающий."
-                ),
-                "language": "ru",
-                "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ"),
-                "fallback": True,
-            }
-            await store.patch(call_id, status="active", **fallback)
-            session = await store.read(call_id)
-            log.warning(
-                "session file missing for call=%s; continuing with generic Russian greeting fallback",
-                call_id,
-            )
+            phone_duty_url = clean_optional_text(getattr(args, "phone_duty_url", ""))
+            if not phone_duty_url:
+                log.error("session missing call=%s and phone duty is not configured; failing closed", call_id)
+                writer.write(packet(TYPE_ERROR, b"session missing; phone duty not configured"))
+                await writer.drain()
+                await store.patch(
+                    call_id,
+                    status="failed",
+                    result={"success": False, "error": "session_missing_no_phone_duty"},
+                )
+                return
+            try:
+                session = await handle_inbound_call(
+                    call_id=call_id,
+                    control_url=phone_duty_url,
+                    session_dir=Path(args.session_dir),
+                    timeout=float(getattr(args, "phone_duty_timeout", 5.0) or 5.0),
+                )
+            except Exception as exc:
+                log.error("inbound phone duty unavailable call=%s: %s", call_id, exc)
+                writer.write(packet(TYPE_ERROR, b"inbound duty unavailable"))
+                await writer.drain()
+                await store.patch(
+                    call_id,
+                    status="failed",
+                    result={"success": False, "error": f"phone_duty_unavailable: {exc}"},
+                )
+                return
+            log.info("inbound session created from active phone duty call=%s", call_id)
         await store.patch(call_id, status="active")
 
         openai_api_key = args.openai_api_key or os.getenv("OPENAI_API_KEY")
         if not openai_api_key:
-            raise RuntimeError("OPENAI_API_KEY is required for STT/dialog in elevenlabs bridge")
-        elevenlabs_api_key = args.elevenlabs_api_key or os.getenv("ELEVENLABS_API_KEY")
-        if not elevenlabs_api_key:
-            raise RuntimeError("ELEVENLABS_API_KEY is required for voice generation")
-
-        tts_client = ElevenLabsTtsClient(
-            api_key=elevenlabs_api_key,
-            voice_id=args.elevenlabs_voice_id,
-            model_id=args.elevenlabs_model,
-            output_format=args.elevenlabs_output_format,
-            language_code=args.elevenlabs_language_code,
-        )
-        bridge = TextRealtimeElevenLabsBridge(
+            raise RuntimeError("OPENAI_API_KEY is required for STT/dialog in text TTS bridge")
+        tts_provider = str(getattr(args, "tts_provider", "elevenlabs") or "elevenlabs").strip().lower()
+        if tts_provider == "genvoice":
+            tts_client = make_genvoice_client(args)
+            bridge_class = TextRealtimeGenVoiceBridge
+        elif tts_provider == "elevenlabs":
+            elevenlabs_api_key = args.elevenlabs_api_key or os.getenv("ELEVENLABS_API_KEY")
+            if not elevenlabs_api_key:
+                raise RuntimeError("ELEVENLABS_API_KEY is required for ElevenLabs TTS")
+            tts_client = ElevenLabsTtsClient(
+                api_key=elevenlabs_api_key,
+                voice_id=args.elevenlabs_voice_id,
+                model_id=args.elevenlabs_model,
+                output_format=args.elevenlabs_output_format,
+                language_code=args.elevenlabs_language_code,
+            )
+            bridge_class = TextRealtimeElevenLabsBridge
+        else:
+            raise RuntimeError(f"unsupported TTS_PROVIDER={tts_provider!r}")
+        bridge = bridge_class(
             call_id=call_id,
             session=session,
             audio_type=DEFAULT_AUDIO_TYPE,
@@ -610,6 +1187,9 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
             realtime_model=args.realtime_model,
             tts_client=tts_client,
             store=store,
+            bridge_events_url=getattr(args, "bridge_events_url", None) or os.getenv("NOVOFON_BRIDGE_EVENTS_URL"),
+            consult_url=getattr(args, "consult_url", None) or os.getenv("NOVOFON_CONSULT_URL") or DEFAULT_CONSULT_URL,
+            consult_timeout=float(getattr(args, "consult_timeout", DEFAULT_CONSULT_TIMEOUT) or DEFAULT_CONSULT_TIMEOUT),
         )
         await bridge.connect()
         receiver_task = asyncio.create_task(bridge.receive_realtime())
@@ -676,37 +1256,55 @@ async def handle_client(reader: asyncio.StreamReader, writer: asyncio.StreamWrit
 
 
 async def amain() -> None:
-    parser = argparse.ArgumentParser(description="Asterisk AudioSocket bridge to OpenAI Realtime text + ElevenLabs TTS")
+    parser = argparse.ArgumentParser(description="Asterisk AudioSocket bridge to OpenAI Realtime text + selectable streaming TTS")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8090)
     parser.add_argument("--session-dir", default=os.getenv("NOVOFON_SESSION_DIR", DEFAULT_SESSION_DIR))
     parser.add_argument("--session-wait", type=float, default=5.0)
     parser.add_argument("--realtime-model", "--model", default=os.getenv("OPENAI_REALTIME_MODEL", DEFAULT_REALTIME_MODEL))
     parser.add_argument("--openai-api-key", default=None)
+    parser.add_argument("--tts-provider", choices=("elevenlabs", "genvoice"), default=os.getenv("TTS_PROVIDER", "elevenlabs").lower())
     parser.add_argument("--elevenlabs-api-key", default=None)
     parser.add_argument("--elevenlabs-model", default=os.getenv("ELEVENLABS_MODEL", DEFAULT_ELEVENLABS_MODEL))
     parser.add_argument("--elevenlabs-voice-id", default=os.getenv("ELEVENLABS_VOICE_ID", DEFAULT_ELEVENLABS_VOICE_ID))
     parser.add_argument("--elevenlabs-output-format", default=os.getenv("ELEVENLABS_OUTPUT_FORMAT", DEFAULT_ELEVENLABS_OUTPUT_FORMAT))
     parser.add_argument("--elevenlabs-language-code", default=os.getenv("ELEVENLABS_LANGUAGE_CODE", DEFAULT_ELEVENLABS_LANGUAGE_CODE))
+    parser.add_argument("--genvoice-api-key", default=None)
+    parser.add_argument("--genvoice-ws-url", default=os.getenv("GENVOICE_WS_URL", DEFAULT_GENVOICE_WS_URL))
+    parser.add_argument("--genvoice-voice-id", default=os.getenv("GENVOICE_VOICE_ID", DEFAULT_GENVOICE_VOICE_ID))
+    parser.add_argument("--genvoice-output-format", default=os.getenv("GENVOICE_OUTPUT_FORMAT", DEFAULT_GENVOICE_OUTPUT_FORMAT))
+    parser.add_argument("--genvoice-speed", type=float, default=float(os.getenv("GENVOICE_SPEED") or 1.0))
+    parser.add_argument("--genvoice-inactivity-timeout", type=int, default=int(os.getenv("GENVOICE_INACTIVITY_TIMEOUT") or 180))
+    parser.add_argument("--genvoice-first-chunk-threshold", type=int, default=int(os.getenv("GENVOICE_FIRST_CHUNK_THRESHOLD") or 50))
+    parser.add_argument("--genvoice-subsequent-chunk-threshold", type=int, default=int(os.getenv("GENVOICE_SUBSEQUENT_CHUNK_THRESHOLD") or 80))
+    parser.add_argument("--bridge-events-url", default=os.getenv("NOVOFON_BRIDGE_EVENTS_URL", ""))
+    parser.add_argument("--phone-duty-url", default=os.getenv("NOVOFON_PHONE_DUTY_URL", ""))
+    parser.add_argument("--phone-duty-timeout", type=float, default=float(os.getenv("NOVOFON_PHONE_DUTY_TIMEOUT") or 5.0))
+    parser.add_argument("--consult-url", default=os.getenv("NOVOFON_CONSULT_URL", DEFAULT_CONSULT_URL))
+    parser.add_argument("--consult-timeout", type=float, default=float(os.getenv("NOVOFON_CONSULT_TIMEOUT") or DEFAULT_CONSULT_TIMEOUT))
     # Backward-compatible no-op for service files that still pass --voice.
     parser.add_argument("--voice", default=None, help=argparse.SUPPRESS)
     args = parser.parse_args()
 
     if not (args.openai_api_key or os.getenv("OPENAI_API_KEY")):
         log.warning("OPENAI_API_KEY is not set; calls will fail instead of pretending to converse")
-    if not (args.elevenlabs_api_key or os.getenv("ELEVENLABS_API_KEY")):
-        log.warning("ELEVENLABS_API_KEY is not set; calls will fail instead of pretending to generate voice")
+    if args.tts_provider == "elevenlabs" and not (args.elevenlabs_api_key or os.getenv("ELEVENLABS_API_KEY")):
+        log.warning("ELEVENLABS_API_KEY is not set; ElevenLabs calls will fail")
+    if args.tts_provider == "genvoice" and not (args.genvoice_api_key or os.getenv("GENVOICE_API_KEY")):
+        log.warning("GENVOICE_API_KEY is not set; GenVoice calls will fail")
 
     server = await asyncio.start_server(lambda r, w: handle_client(r, w, args), host=args.host, port=args.port)
     sockets = ", ".join(str(s.getsockname()) for s in server.sockets or [])
+    provider_voice = args.genvoice_voice_id if args.tts_provider == "genvoice" else args.elevenlabs_voice_id
+    provider_output = args.genvoice_output_format if args.tts_provider == "genvoice" else args.elevenlabs_output_format
     log.info(
-        "listening on %s session_dir=%s realtime_model=%s elevenlabs_model=%s voice_id=%s output=%s",
+        "listening on %s session_dir=%s realtime_model=%s tts_provider=%s voice_id=%s output=%s",
         sockets,
         args.session_dir,
         args.realtime_model,
-        args.elevenlabs_model,
-        args.elevenlabs_voice_id,
-        args.elevenlabs_output_format,
+        args.tts_provider,
+        provider_voice,
+        provider_output,
     )
 
     stop = asyncio.Event()
