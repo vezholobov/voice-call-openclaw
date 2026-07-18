@@ -154,7 +154,7 @@ callee: Здравствуйте! Я личный ассистент Витал�
 assistant: Контрольная фраза GenVoice прошла успешно.
 ```
 
-No warnings or bridge errors were observed during the run.
+The combined playback artifact is `/tmp/genvoice-openai-audiosocket-e2e-combined.wav`; the first and second turns are also saved separately with `-first.wav` and `-second.wav` suffixes.
 
 ## Switching and rollback
 
