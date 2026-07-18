@@ -317,6 +317,205 @@ test("bridge-events HTTP route records completion and queues delivery", async ()
   assert.equal(patched.delivery.nextTurnInjection.id, "inj-route");
 });
 
+test("bridge-events HTTP route rejects a non-terminal session", async () => {
+  const { default: register } = await import("../dist/index.js");
+  const { writeCallSession } = await import("../dist/session-store.js");
+  const { Readable, Writable } = await import("node:stream");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "dddddddd-dddd-4ddd-8ddd-dddddddddddd";
+  await writeCallSession(tmp, {
+    callId,
+    to: "+15500000000",
+    from: "+15500000004",
+    task: "Принять сообщение",
+    status: "active",
+    createdAt: "2026-07-18T11:10:00.000Z",
+  });
+  const harness = makeApi({
+    enabled: true,
+    fromNumber: "+15500000000",
+    sessionDir: tmp,
+    novofon: { asteriskAmiSecret: "dummy-secret" },
+  });
+  register(harness.api);
+
+  const req = Readable.from([JSON.stringify({ callId, status: "completed" })]);
+  req.method = "POST";
+  req.url = "/voice/bridge-events";
+  req.headers = { host: "localhost" };
+  let statusCode = 0;
+  let responseBody = "";
+  const res = new Writable({
+    write(chunk, _encoding, callback) { responseBody += chunk.toString(); callback(); },
+  });
+  res.writeHead = (code, headers) => { statusCode = code; res.headers = headers; return res; };
+  res.end = (chunk) => { if (chunk) responseBody += chunk.toString(); res.emit("finish"); };
+
+  const bridgeRoute = harness.routeForPath("/voice/bridge-events");
+  const handled = await bridgeRoute.handler(req, res);
+
+  assert.equal(handled, true);
+  assert.equal(statusCode, 409);
+  assert.match(responseBody, /"ok"\s*:\s*false/);
+  assert.match(responseBody, /call_not_terminal/);
+});
+
+test("completion delivery waits for Telegram ACK and coalesces concurrent triggers", async () => {
+  const { deliverCallCompletion } = await import("../dist/index.js");
+  const { writeCallSession, readCallSession } = await import("../dist/session-store.js");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+  const session = {
+    callId,
+    to: "+15500000000",
+    from: "+15500000001",
+    caller: "+15500000001",
+    direction: "inbound",
+    task: "Принять сообщение",
+    status: "completed",
+    createdAt: "2026-07-18T08:10:00.000Z",
+    transcript: [{ speaker: "callee", text: "Я Мария, выгул завершён, жду оплату", at: "2026-07-18T08:12:00.000Z" }],
+    result: { success: true, summary: "Мария завершила выгул и ждёт оплату" },
+    delivery: { sessionKey: "agent:main:telegram:group:-1001234567890:topic:4", registeredAt: "2026-07-18T08:10:00.000Z" },
+  };
+  await writeCallSession(tmp, session);
+  let sends = 0;
+  const notificationSender = async ({ route, text }) => {
+    sends += 1;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    assert.deepEqual(route, { chatId: "-1001234567890", threadId: 4 });
+    assert.match(text, /Мария завершила выгул/);
+    return { messageId: "tg-101", chatId: route.chatId, threadId: route.threadId };
+  };
+  const fakeApi = { logger: { info() {}, warn() {}, error() {} } };
+
+  const [first, second] = await Promise.all([
+    deliverCallCompletion(fakeApi, { sessionDir: tmp, notificationSender }, session, "bridge-http-event"),
+    deliverCallCompletion(fakeApi, { sessionDir: tmp, notificationSender }, session, "background-watcher"),
+  ]);
+  const patched = await readCallSession(tmp, callId);
+
+  assert.equal(sends, 1, "parallel bridge/watcher triggers must produce one Telegram message");
+  assert.equal(first.delivered, true);
+  assert.equal(second.delivered, true);
+  assert.equal(patched.delivery.telegram.messageId, "tg-101");
+  assert.equal(typeof patched.delivery.telegram.sentAt, "string");
+
+  await deliverCallCompletion(fakeApi, { sessionDir: tmp, notificationSender }, patched, "orphan-scanner");
+  assert.equal(sends, 1, "a Telegram-ACKed completion must not be sent again");
+});
+
+test("failed Telegram completion remains pending and succeeds on retry", async () => {
+  const { deliverCallCompletion } = await import("../dist/index.js");
+  const { writeCallSession, readCallSession } = await import("../dist/session-store.js");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+  const session = {
+    callId,
+    to: "+15500000000",
+    from: "+15500000002",
+    direction: "inbound",
+    task: "Принять сообщение",
+    status: "completed",
+    createdAt: "2026-07-18T09:10:00.000Z",
+    result: { success: true, summary: "Нужно перезвонить" },
+    delivery: { sessionKey: "agent:main:telegram:group:-1001234567890:topic:4", registeredAt: "2026-07-18T09:10:00.000Z" },
+  };
+  await writeCallSession(tmp, session);
+  let attempts = 0;
+  const notificationSender = async ({ route }) => {
+    attempts += 1;
+    if (attempts === 1) throw new Error("temporary Telegram outage");
+    return { messageId: "tg-202", chatId: route.chatId, threadId: route.threadId };
+  };
+  const fakeApi = { logger: { info() {}, warn() {}, error() {} } };
+
+  const failed = await deliverCallCompletion(fakeApi, { sessionDir: tmp, notificationSender }, session, "bridge-http-event");
+  const pending = await readCallSession(tmp, callId);
+  assert.equal(failed.delivered, false);
+  assert.equal(pending.delivery.telegram.attempts, 1);
+  assert.match(pending.delivery.telegram.error, /temporary Telegram outage/);
+  assert.equal(pending.delivery.telegram.sentAt, undefined);
+
+  const retried = await deliverCallCompletion(fakeApi, { sessionDir: tmp, notificationSender }, pending, "orphan-scanner");
+  const delivered = await readCallSession(tmp, callId);
+  assert.equal(retried.delivered, true);
+  assert.equal(attempts, 2);
+  assert.equal(delivered.delivery.telegram.attempts, 2);
+  assert.equal(delivered.delivery.telegram.messageId, "tg-202");
+  assert.equal(typeof delivered.delivery.telegram.sentAt, "string");
+  assert.equal(delivered.delivery.telegram.error, undefined);
+});
+
+test("completion Telegram route falls back to the unique enabled main topic", async () => {
+  const { resolveCompletionTelegramRoute } = await import("../dist/index.js");
+  const cfg = {
+    channels: {
+      telegram: {
+        groups: {
+          "-1001234567890": {
+            topics: {
+              2: { enabled: true, agentId: "other" },
+              4: { enabled: true, agentId: "main" },
+            },
+          },
+        },
+      },
+    },
+  };
+
+  assert.deepEqual(resolveCompletionTelegramRoute(cfg), { chatId: "-1001234567890", threadId: 4 });
+  assert.equal(
+    resolveCompletionTelegramRoute(undefined, "agent:main:telegram:group:not-a-chat:topic:4"),
+    undefined,
+  );
+});
+
+test("orphan scanner retries an observed completion until Telegram ACK", async () => {
+  const { scanUndeliveredCompletions } = await import("../dist/index.js");
+  const { writeCallSession, readCallSession } = await import("../dist/session-store.js");
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "novofon-sessions-"));
+  const callId = "cccccccc-cccc-4ccc-8ccc-cccccccccccc";
+  await writeCallSession(tmp, {
+    callId,
+    to: "+15500000000",
+    from: "+15500000003",
+    direction: "inbound",
+    task: "Принять сообщение",
+    status: "completed",
+    createdAt: "2026-07-18T10:10:00.000Z",
+    result: { success: true, summary: "Повторная доставка" },
+    delivery: {
+      sessionKey: "agent:main:telegram:group:-1001234567890:topic:4",
+      registeredAt: "2026-07-18T10:10:00.000Z",
+      observedCompletedAt: "2026-07-18T10:11:00.000Z",
+      telegram: {
+        attempts: 1,
+        lastAttemptAt: "2026-07-18T10:11:00.000Z",
+        error: "temporary Telegram outage",
+      },
+    },
+  });
+  let sends = 0;
+  await scanUndeliveredCompletions(
+    { logger: { info() {}, warn() {}, error() {} } },
+    { sessionDir: tmp },
+    {
+      cutoffMs: Date.parse("2026-07-18T10:00:00.000Z"),
+      notificationSender: async ({ route }) => {
+        sends += 1;
+        return { messageId: "tg-303", chatId: route.chatId, threadId: route.threadId };
+      },
+    },
+  );
+
+  const delivered = await readCallSession(tmp, callId);
+  assert.equal(sends, 1);
+  assert.equal(delivered.delivery.telegram.attempts, 2);
+  assert.equal(delivered.delivery.telegram.messageId, "tg-303");
+  assert.equal(typeof delivered.delivery.telegram.sentAt, "string");
+});
+
 
 test("provider resolves AMI Response frames for Login and Originate", async () => {
   const { NovofonProvider } = await import("../dist/provider.js");

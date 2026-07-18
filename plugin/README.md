@@ -13,6 +13,9 @@ self-contained: it does not import OpenClaw's workspace-only
 - Supports `hangup` through AMI `Hangup`.
 - Supports `status/get_status` and merges live AMI state with session JSON so the
   bot can read transcript/result written by the bridge.
+- Delivers terminal call summaries directly to the configured Telegram chat or
+  topic, persists Telegram's `message_id` as an ACK, and retries pending
+  completions through a durable orphan scanner without duplicate sends.
 - Parses optional provider webhooks into normalized call events.
 
 It does **not** own live speech. The Python bridge owns ASR/LLM/TTS because live
@@ -85,6 +88,31 @@ export NOVOFON_ASTERISK_AMI_SECRET='<local AMI secret>'
 ```json
 { "action": "get_status", "callId": "<uuid>" }
 ```
+
+## Durable post-call notification
+
+`enqueueSystemEvent` and next-turn injection store context but do not wake a
+completed standalone-plugin run. Post-call notification therefore uses Telegram
+delivery as the primary path:
+
+1. Resolve the Telegram account/token through
+   `openclaw/plugin-sdk/telegram-account`.
+2. Parse the destination chat/topic from the saved `delivery.sessionKey`; if it
+   is missing, use the unique enabled Telegram topic assigned to `agentId=main`.
+3. Send a deterministic transcript/result summary through Telegram Bot API.
+4. Persist `delivery.telegram.sentAt` and `delivery.telegram.messageId` only
+   after Telegram returns `ok=true`.
+5. Keep failures pending. The orphan scanner retries them with backoff, while an
+   in-process `callId` map coalesces concurrent bridge/watcher/scanner triggers.
+
+The persistent `.completion-notifier-enabled-at` cutoff prevents a first deploy
+from replaying historical calls. New terminal calls are never considered
+delivered until a Telegram ACK is stored. `/voice/bridge-events` returns
+`409 call_not_terminal` when the bridge event arrives before terminal session
+state is visible.
+
+Regression coverage includes concurrent deduplication, failure/retry, route
+fallback, malformed chat IDs, terminal-state enforcement, and orphan recovery.
 
 ## Why not extend the stock OpenClaw voice-call plugin?
 

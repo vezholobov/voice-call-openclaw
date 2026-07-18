@@ -166,8 +166,13 @@ The `voice_call_novofon` tool manages duty through `phone_duty_set`,
 available through the ElevenLabs client tool `consult_openclaw`; outbound
 sessions remain `consult.mode=off` and receive an explicit empty client-tool
 list. All control routes use OpenClaw gateway authentication. Completion results
-are persisted in session JSON and `.completion-events.jsonl`, and duty created
-from an OpenClaw tool session carries its delivery session key into inbound calls.
+are persisted in session JSON and `.completion-events.jsonl`. The plugin sends a
+deterministic post-call summary directly through the configured Telegram bot,
+stores Telegram's `message_id` as the durable delivery ACK, and retries terminal
+sessions that still lack an ACK. Concurrent bridge/watcher/scanner triggers are
+coalesced by `callId`, so one completed call produces one Telegram notification.
+Next-turn injection/system events remain optional agent context rather than the
+notification transport.
 
 ## License
 

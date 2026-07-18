@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 
@@ -75,6 +76,15 @@ export interface CallSession {
       at: string;
       error?: string;
     };
+    telegram?: {
+      attempts: number;
+      lastAttemptAt: string;
+      sentAt?: string;
+      messageId?: string;
+      chatId?: string;
+      threadId?: number;
+      error?: string;
+    };
   };
   result?: {
     success?: boolean;
@@ -101,7 +111,7 @@ export async function writeCallSession(sessionDir: string, session: CallSession)
   assertSafeCallId(session.callId);
   await fs.mkdir(sessionDir, { recursive: true });
   const file = callSessionPath(sessionDir, session.callId);
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
   await fs.writeFile(tmp, `${JSON.stringify(session, null, 2)}\n`, "utf8");
   await fs.rename(tmp, file);
   return file;
@@ -135,7 +145,7 @@ export function phoneDutyPath(sessionDir: string): string {
 export async function writePhoneDuty(sessionDir: string, duty: PhoneDuty): Promise<string> {
   await fs.mkdir(sessionDir, { recursive: true });
   const file = phoneDutyPath(sessionDir);
-  const tmp = `${file}.tmp-${process.pid}-${Date.now()}`;
+  const tmp = `${file}.tmp-${process.pid}-${Date.now()}-${crypto.randomUUID()}`;
   await fs.writeFile(tmp, `${JSON.stringify(duty, null, 2)}\n`, "utf8");
   await fs.rename(tmp, file);
   return file;

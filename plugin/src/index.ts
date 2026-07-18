@@ -78,6 +78,27 @@ type NextTurnInjectionResult = {
 };
 
 type SystemEventResult = { enqueued: boolean; id?: string; reason?: string };
+export type CompletionTelegramRoute = { chatId: string; threadId?: number };
+export type CompletionNotificationReceipt = {
+  messageId: string;
+  chatId: string;
+  threadId?: number;
+};
+export type CompletionNotificationSender = (params: {
+  api: PluginApiLike;
+  session: CallSession;
+  route: CompletionTelegramRoute;
+  text: string;
+}) => Promise<CompletionNotificationReceipt>;
+type CompletionDeliveryResult = {
+  enqueued: boolean;
+  delivered: boolean;
+  sessionKey?: string;
+  id?: string;
+  messageId?: string;
+  reason?: string;
+  skipped?: boolean;
+};
 type ConsultRunner = (args: {
   callId: string;
   prompt: string;
@@ -245,7 +266,9 @@ const TERMINAL_STATUSES = new Set(["completed", "failed"]);
 const DEFAULT_WAIT_TIMEOUT_MS = 600_000;
 const DEFAULT_WAIT_POLL_INTERVAL_MS = 2_000;
 const DELIVERY_EVENT_LOG = ".completion-events.jsonl";
+const NOTIFICATION_CUTOFF_FILE = ".completion-notifier-enabled-at";
 const activeWatchers = new Map<string, Promise<void>>();
+const activeCompletionDeliveries = new Map<string, Promise<CompletionDeliveryResult>>();
 const consultReservations = new Map<string, Promise<void>>();
 let consultHardTimeoutMs = 5_000;
 const CONSULT_SAFE_TIMEOUT_PAYLOAD = {
@@ -257,14 +280,26 @@ type RealtimeVoiceSdk = {
   consultRealtimeVoiceAgent: (params: Record<string, unknown>) => Promise<{ text?: string }>;
   resolveRealtimeVoiceAgentConsultToolsAllow: (policy: string | undefined) => string[] | undefined;
 };
+type TelegramAccountSdk = {
+  resolveTelegramAccount: (params: { cfg: Record<string, unknown>; accountId?: string }) => {
+    accountId: string;
+    token?: string;
+  };
+};
 const dynamicImport = new Function("specifier", "return import(specifier)") as (
   specifier: string,
 ) => Promise<unknown>;
 let realtimeVoiceSdkPromise: Promise<RealtimeVoiceSdk> | undefined;
+let telegramAccountSdkPromise: Promise<TelegramAccountSdk> | undefined;
 
 function loadRealtimeVoiceSdk(): Promise<RealtimeVoiceSdk> {
   realtimeVoiceSdkPromise ??= dynamicImport("openclaw/plugin-sdk/realtime-voice") as Promise<RealtimeVoiceSdk>;
   return realtimeVoiceSdkPromise;
+}
+
+function loadTelegramAccountSdk(): Promise<TelegramAccountSdk> {
+  telegramAccountSdkPromise ??= dynamicImport("openclaw/plugin-sdk/telegram-account") as Promise<TelegramAccountSdk>;
+  return telegramAccountSdkPromise;
 }
 
 function createDefaultConsultRunner(api: PluginApiLike): ConsultRunner | null {
@@ -358,7 +393,9 @@ function clampNumber(value: number | undefined, fallback: number, min: number, m
   return Math.max(min, Math.min(max, Math.trunc(value as number)));
 }
 
-function isTerminalSession(session: CallSession | undefined): session is CallSession {
+type TerminalCallSession = CallSession & { status: "completed" | "failed" };
+
+function isTerminalSession(session: CallSession | undefined): session is TerminalCallSession {
   return Boolean(session && TERMINAL_STATUSES.has(session.status));
 }
 
@@ -423,6 +460,100 @@ function buildCompletionInjectionText(session: CallSession): string {
   return fields.join("\n");
 }
 
+function asObject(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+export function resolveCompletionTelegramRoute(
+  config: Record<string, unknown> | undefined,
+  sessionKey?: string,
+): CompletionTelegramRoute | undefined {
+  const parsed = sessionKey?.match(/:telegram:(?:group|direct):([^:]+)(?::topic:(\d+))?(?::|$)/);
+  if (parsed?.[1] && /^-?\d+$/.test(parsed[1])) {
+    const threadId = parsed[2] ? Number(parsed[2]) : undefined;
+    return {
+      chatId: parsed[1],
+      ...(Number.isSafeInteger(threadId) && (threadId as number) > 0 ? { threadId } : {}),
+    };
+  }
+
+  const channels = asObject(config?.channels);
+  const telegram = asObject(channels?.telegram);
+  const groups = asObject(telegram?.groups);
+  if (!groups) return undefined;
+  const candidates: CompletionTelegramRoute[] = [];
+  for (const [chatId, rawGroup] of Object.entries(groups)) {
+    const group = asObject(rawGroup);
+    if (!group || group.enabled === false) continue;
+    const topics = asObject(group.topics);
+    if (!topics) continue;
+    for (const [rawThreadId, rawTopic] of Object.entries(topics)) {
+      const topic = asObject(rawTopic);
+      const threadId = Number(rawThreadId);
+      if (!topic || topic.enabled === false || topic.agentId !== "main") continue;
+      if (!Number.isSafeInteger(threadId) || threadId <= 0) continue;
+      candidates.push({ chatId, threadId });
+    }
+  }
+  return candidates.length === 1 ? candidates[0] : undefined;
+}
+
+export function buildCompletionNotificationText(session: CallSession): string {
+  const direction = session.direction === "inbound" ? "Входящий" : session.direction === "outbound" ? "Исходящий" : "Телефонный";
+  const counterparty = session.direction === "inbound"
+    ? (session.caller || session.from || session.to)
+    : (session.to || session.caller || session.from);
+  const summary = session.result?.summary
+    || (session.status === "failed" ? "Звонок завершился ошибкой." : "Звонок завершён.");
+  const transcriptTail = (session.transcript ?? [])
+    .slice(-8)
+    .map((item) => `${item.speaker === "callee" ? "Собеседник" : item.speaker === "assistant" ? "Ассистент" : "Система"}: ${item.text.trim()}`)
+    .filter((line) => !line.endsWith(": "))
+    .join("\n");
+  const fields = [
+    `📞 ${direction} звонок завершён`,
+    counterparty ? `Номер: ${counterparty}` : "",
+    `Статус: ${session.status}`,
+    `Итог: ${summary}`,
+    session.task ? `Задача: ${session.task}` : "",
+    transcriptTail ? `Последние реплики:\n${transcriptTail}` : "",
+    `callId: ${session.callId}`,
+  ].filter(Boolean);
+  return fields.join("\n").slice(0, 3900);
+}
+
+const defaultCompletionNotificationSender: CompletionNotificationSender = async ({ api, route, text }) => {
+  if (!api.config) throw new Error("OpenClaw config is unavailable for Telegram delivery");
+  const sdk = await loadTelegramAccountSdk();
+  const account = sdk.resolveTelegramAccount({ cfg: api.config });
+  const token = account.token?.trim();
+  if (!token) throw new Error(`Telegram account ${account.accountId || "default"} has no resolved bot token`);
+  const response = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      chat_id: route.chatId,
+      text,
+      disable_web_page_preview: true,
+      ...(route.threadId ? { message_thread_id: route.threadId } : {}),
+    }),
+    signal: AbortSignal.timeout(15_000),
+  });
+  const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+  const result = asObject(payload.result);
+  if (!response.ok || payload.ok !== true || result?.message_id === undefined) {
+    const description = typeof payload.description === "string" ? payload.description : `HTTP ${response.status}`;
+    throw new Error(`Telegram sendMessage failed: ${description}`);
+  }
+  return {
+    messageId: String(result.message_id),
+    chatId: String(asObject(result.chat)?.id ?? route.chatId),
+    ...(route.threadId ? { threadId: route.threadId } : {}),
+  };
+};
+
 function resolveEnqueueNextTurnInjection(api: PluginApiLike): ((injection: NextTurnInjection) => Promise<NextTurnInjectionResult>) | undefined {
   return api.session?.workflow?.enqueueNextTurnInjection ?? api.enqueueNextTurnInjection;
 }
@@ -447,16 +578,41 @@ function buildInboundDutyPayload(duty: PhoneDuty, caller: string): string {
   return `Входящий звонок. ${duty.briefing}`;
 }
 
-export async function deliverCallCompletion(
+export function deliverCallCompletion(
   api: PluginApiLike,
-  options: { sessionDir: string },
+  options: { sessionDir: string; notificationSender?: CompletionNotificationSender },
   inputSession: CallSession,
   reason = "watcher",
-): Promise<{ enqueued: boolean; sessionKey?: string; id?: string; reason?: string; skipped?: boolean }> {
+): Promise<CompletionDeliveryResult> {
+  const active = activeCompletionDeliveries.get(inputSession.callId);
+  if (active) return active;
+  const task = deliverCallCompletionUnlocked(api, options, inputSession, reason)
+    .finally(() => activeCompletionDeliveries.delete(inputSession.callId));
+  activeCompletionDeliveries.set(inputSession.callId, task);
+  return task;
+}
+
+async function deliverCallCompletionUnlocked(
+  api: PluginApiLike,
+  options: { sessionDir: string; notificationSender?: CompletionNotificationSender },
+  inputSession: CallSession,
+  reason: string,
+): Promise<CompletionDeliveryResult> {
   const fresh = (await readCallSessionMaybe(options.sessionDir, inputSession.callId)) ?? inputSession;
   if (!isTerminalSession(fresh)) {
-    return { enqueued: false, reason: "not_terminal", skipped: true };
+    return { enqueued: false, delivered: false, reason: "not_terminal", skipped: true };
   }
+  if (fresh.delivery?.telegram?.sentAt) {
+    return {
+      enqueued: Boolean(fresh.delivery.nextTurnInjection?.enqueued),
+      delivered: true,
+      sessionKey: fresh.delivery.sessionKey,
+      id: fresh.delivery.nextTurnInjection?.id,
+      messageId: fresh.delivery.telegram.messageId,
+      skipped: true,
+    };
+  }
+
   const delivery = { ...(fresh.delivery ?? {}) };
   const sessionKey = delivery.sessionKey;
   const at = nowIso();
@@ -478,7 +634,7 @@ export async function deliverCallCompletion(
       injectionError = error instanceof Error ? error.message : String(error);
     }
   } else if (!sessionKey) {
-    injectionError = "missing delivery.sessionKey; result stored in session JSON and completion inbox only";
+    injectionError = "missing delivery.sessionKey; agent context injection skipped";
   } else {
     injectionError = "enqueueNextTurnInjection API is unavailable";
   }
@@ -511,6 +667,40 @@ export async function deliverCallCompletion(
   } else {
     systemEventError = "enqueueSystemEvent API is unavailable";
   }
+
+  const route = resolveCompletionTelegramRoute(api.config, sessionKey);
+  const previousTelegram = delivery.telegram;
+  const attempts = (previousTelegram?.attempts ?? 0) + (route ? 1 : 0);
+  let notificationReceipt: CompletionNotificationReceipt | undefined;
+  let notificationError: string | undefined;
+  if (!route) {
+    notificationError = "no unique Telegram delivery route could be resolved";
+  } else {
+    try {
+      notificationReceipt = await (options.notificationSender ?? defaultCompletionNotificationSender)({
+        api,
+        session: fresh,
+        route,
+        text: buildCompletionNotificationText(fresh),
+      });
+    } catch (error) {
+      notificationError = error instanceof Error ? error.message : String(error);
+    }
+  }
+  const delivered = Boolean(notificationReceipt);
+  const telegram: NonNullable<NonNullable<CallSession["delivery"]>["telegram"]> = {
+    attempts,
+    lastAttemptAt: at2,
+    ...(notificationReceipt
+      ? {
+          sentAt: nowIso(),
+          messageId: notificationReceipt.messageId,
+          chatId: notificationReceipt.chatId,
+          ...(notificationReceipt.threadId ? { threadId: notificationReceipt.threadId } : {}),
+        }
+      : {}),
+    ...(notificationError ? { error: notificationError } : {}),
+  };
   const updatedDelivery: NonNullable<CallSession["delivery"]> = {
     ...delivery,
     observedCompletedAt: delivery.observedCompletedAt ?? at,
@@ -529,6 +719,7 @@ export async function deliverCallCompletion(
       at: at2,
       error: systemEventError,
     },
+    telegram,
   };
   const updated = await patchCallSession(options.sessionDir, fresh.callId, { delivery: updatedDelivery });
   await appendDeliveryEvent(options.sessionDir, {
@@ -539,8 +730,19 @@ export async function deliverCallCompletion(
     delivery: updated.delivery,
     reason,
   }).catch((error) => api.logger?.warn?.(`novofon completion event append failed: ${String(error)}`));
-  api.logger?.info?.(`novofon call completion observed callId=${fresh.callId} status=${fresh.status} enqueued=${enqueued}`);
-  return { enqueued, id: injectionResult?.id, sessionKey, reason: injectionError };
+  if (delivered) {
+    api.logger?.info?.(`novofon call completion delivered callId=${fresh.callId} telegramMessageId=${notificationReceipt?.messageId}`);
+  } else {
+    api.logger?.warn?.(`novofon call completion pending callId=${fresh.callId} error=${notificationError}`);
+  }
+  return {
+    enqueued,
+    delivered,
+    id: injectionResult?.id,
+    sessionKey,
+    messageId: notificationReceipt?.messageId,
+    reason: notificationError ?? injectionError,
+  };
 }
 
 function startCompletionWatcher(api: PluginApiLike, config: NovofonVoiceCallConfig, callId: string): void {
@@ -561,23 +763,66 @@ function startCompletionWatcher(api: PluginApiLike, config: NovofonVoiceCallConf
   activeWatchers.set(callId, watcher);
 }
 
-async function scanUndeliveredCompletions(api: PluginApiLike, config: NovofonVoiceCallConfig): Promise<void> {
+async function readOrCreateNotificationCutoff(sessionDir: string): Promise<number> {
+  const file = `${sessionDir.replace(/\/+$/, "")}/${NOTIFICATION_CUTOFF_FILE}`;
+  await fs.mkdir(sessionDir, { recursive: true });
+  const createdAt = nowIso();
+  const handle = await fs.open(file, "wx").catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "EEXIST") return undefined;
+    throw error;
+  });
+  if (handle) {
+    try {
+      await handle.writeFile(`${createdAt}\n`, "utf8");
+    } finally {
+      await handle.close();
+    }
+  }
+  const stored = (await fs.readFile(file, "utf8")).trim();
+  const cutoffMs = Date.parse(stored);
+  if (!Number.isFinite(cutoffMs)) throw new Error(`invalid ${NOTIFICATION_CUTOFF_FILE}: ${stored}`);
+  return cutoffMs;
+}
+
+export async function scanUndeliveredCompletions(
+  api: PluginApiLike,
+  config: Pick<NovofonVoiceCallConfig, "sessionDir">,
+  options: { cutoffMs?: number; notificationSender?: CompletionNotificationSender } = {},
+): Promise<void> {
+  const cutoffMs = options.cutoffMs ?? await readOrCreateNotificationCutoff(config.sessionDir);
   const files = await fs.readdir(config.sessionDir).catch(() => []);
   for (const file of files) {
     if (!file.endsWith(".json")) continue;
     const callId = file.slice(0, -5);
     const session = await readCallSessionMaybe(config.sessionDir, callId);
     if (!isTerminalSession(session)) continue;
-    if (!session.delivery?.sessionKey) continue;
-    if (session.delivery?.observedCompletedAt) continue;
-    await deliverCallCompletion(api, { sessionDir: config.sessionDir }, session, "orphan-scanner");
+    if (session.delivery?.telegram?.sentAt) continue;
+    const completedMs = Date.parse(
+      session.delivery?.observedCompletedAt
+      ?? session.updatedAt
+      ?? session.createdAt,
+    );
+    if (Number.isFinite(completedMs) && completedMs < cutoffMs) continue;
+    const attempts = session.delivery?.telegram?.attempts ?? 0;
+    const lastAttemptMs = Date.parse(session.delivery?.telegram?.lastAttemptAt ?? "");
+    const retryDelayMs = Math.min(15 * 60_000, 30_000 * (2 ** Math.max(0, attempts - 1)));
+    if (Number.isFinite(lastAttemptMs) && Date.now() - lastAttemptMs < retryDelayMs) continue;
+    await deliverCallCompletion(
+      api,
+      { sessionDir: config.sessionDir, notificationSender: options.notificationSender },
+      session,
+      "orphan-scanner",
+    );
   }
 }
 
 function startOrphanScanner(api: PluginApiLike, config: NovofonVoiceCallConfig): void {
   if (orphanScanner) return;
+  const cutoffPromise = readOrCreateNotificationCutoff(config.sessionDir);
+  const scan = async () => scanUndeliveredCompletions(api, config, { cutoffMs: await cutoffPromise });
+  void scan().catch((error) => api.logger?.warn?.(`novofon orphan scanner failed: ${String(error)}`));
   orphanScanner = setInterval(() => {
-    void scanUndeliveredCompletions(api, config).catch((error) => api.logger?.warn?.(`novofon orphan scanner failed: ${String(error)}`));
+    void scan().catch((error) => api.logger?.warn?.(`novofon orphan scanner failed: ${String(error)}`));
   }, 30_000);
   orphanScanner.unref?.();
 }
@@ -692,6 +937,15 @@ function registerBridgeEventsRoute(api: PluginApiLike, config: NovofonVoiceCallC
           return true;
         }
         const session = await readCallSession(config.sessionDir, callId);
+        if (!TERMINAL_STATUSES.has(session.status)) {
+          writeJsonResponse(res, 409, {
+            ok: false,
+            error: "call_not_terminal",
+            callId,
+            status: session.status,
+          });
+          return true;
+        }
         const delivery = await deliverCallCompletion(api, { sessionDir: config.sessionDir }, session, "bridge-http-event");
         writeJsonResponse(res, 200, { ok: true, callId, delivery });
         return true;

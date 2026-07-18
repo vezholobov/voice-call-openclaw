@@ -114,8 +114,14 @@ docker exec <bot> openclaw plugins export novofon-voice-call \
   `BindReadOnlyPaths=/run/systemd/resolve/stub-resolv.conf:/etc/resolv.conf`.
   Verify from its mount namespace; combined ElevenLabs setup should be about
   1–2 seconds rather than roughly 16 seconds.
-- Completed calls are appended to `.completion-events.jsonl`; duty enabled from
-  an OpenClaw tool session also delivers the result to that session.
+- Completed calls are appended to `.completion-events.jsonl`. User-visible
+  notification is sent directly through the configured Telegram bot and is not
+  considered delivered until Telegram's `message_id` is stored under
+  `delivery.telegram`. A background orphan scanner retries terminal sessions
+  without an ACK; concurrent bridge/watcher/scanner triggers are coalesced by
+  `callId`. The persistent `.completion-notifier-enabled-at` marker prevents
+  historical calls from being replayed on first deployment. Next-turn injection
+  and system events are context only; they are not a wake mechanism.
 
 Verification without PSTN:
 
