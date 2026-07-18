@@ -1,5 +1,5 @@
 [Unit]
-Description=AudioSocket to OpenAI Realtime text + ElevenLabs TTS bridge for OpenClaw voice calls
+Description=AudioSocket to OpenAI Realtime text + selectable streaming TTS bridge for OpenClaw voice calls
 After=network-online.target
 Wants=network-online.target
 

@@ -88,8 +88,9 @@ $EDITOR bridge/audiosocket_bridge.env
 # v1: OpenAI Realtime voice (STT+LLM+TTS)
 python3 bridge/audiosocket_bridge.py
 
-# v2: OpenAI Realtime text + ElevenLabs TTS voice
-# Requires ELEVENLABS_API_KEY in bridge/audiosocket_bridge.env.
+# v2: OpenAI Realtime STT/VAD/LLM + selectable streaming TTS
+# TTS_PROVIDER=elevenlabs requires ELEVENLABS_API_KEY.
+# TTS_PROVIDER=genvoice requires GENVOICE_API_KEY and GENVOICE_VOICE_ID.
 python3 bridge/audiosocket_bridge_elevenlabs.py
 
 # v2.7: fully ElevenLabs Agent path (ASR+LLM+TTS, no OpenAI in bridge)
@@ -123,15 +124,26 @@ docker restart openclaw-bot-N
 ```bash
 ./scripts/scan-secrets.sh .
 cd plugin && npm test
-cd ../bridge && python test_audiosocket_bridge.py -v && python test_audiosocket_bridge_elevenlabs.py -v && python test_audiosocket_bridge_elevenlabs_agent.py -v
+cd ../bridge && python -m unittest discover -s . -p 'test_*.py' -v
 cd ../asterisk && docker compose config -q
 ```
 
-## ElevenLabs v2 voice notes
+## v2 selectable TTS notes
 
-`bridge/audiosocket_bridge_elevenlabs.py` keeps OpenAI Realtime for STT/dialog,
-but requests text output only and streams that text through ElevenLabs TTS. The
-cheap/fast default model is `eleven_flash_v2_5` with `pcm_16000` output.
+`bridge/audiosocket_bridge_elevenlabs.py` keeps OpenAI Realtime for STT/VAD and
+dialog. `TTS_PROVIDER=elevenlabs` preserves the HTTP-streaming ElevenLabs path;
+`TTS_PROVIDER=genvoice` switches to the native GenVoice Realtime WebSocket
+transport without changing Asterisk, the OpenClaw plugin, or session files.
+
+The GenVoice path sends OpenAI `response.output_text.delta` events as
+`text.chunk`, receives `audio.chunk` concurrently, uses `pcm_8000` directly for
+AudioSocket, and maps barge-in to both OpenAI `response.cancel` and GenVoice
+`interrupt`. One receive task owns the GenVoice WebSocket, so interrupt and
+keepalive cannot race concurrent `recv()` calls. The tested public Russian male
+voice is Артём (`66cec8e5-c020-411a-996f-da7208baead1`).
+
+For ElevenLabs, the cheap/fast default model is `eleven_flash_v2_5` with
+`pcm_16000` output.
 
 With the free ElevenLabs test key, API use of native Russian Voice Library voices
 returned HTTP 402 (`paid_plan_required`). The repo therefore defaults to the

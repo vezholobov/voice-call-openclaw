@@ -2,11 +2,13 @@ import asyncio
 import base64
 import importlib.util
 import json
+import os
 import pathlib
 import tempfile
 import types
 import unittest
 import uuid
+from unittest.mock import AsyncMock, patch
 
 BRIDGE_PATH = pathlib.Path(__file__).with_name("audiosocket_bridge_elevenlabs.py")
 spec = importlib.util.spec_from_file_location("audiosocket_bridge_elevenlabs", BRIDGE_PATH)
@@ -61,6 +63,48 @@ class FakeTtsClient:
         for chunk in self.chunks:
             await asyncio.sleep(0)
             yield chunk
+
+
+class FakeGenVoiceClient:
+    def __init__(self):
+        self.model_id = "genvoice-realtime"
+        self.voice_id = "voice-gen"
+        self.output_rate = 8000
+        self.connected = False
+        self.generation_active = False
+        self.text_deltas = []
+        self.finished = False
+        self.interrupted = False
+        self.audio_ready = asyncio.Event()
+        self.done = asyncio.Event()
+
+    async def connect(self):
+        self.connected = True
+
+    async def start_utterance(self):
+        self.generation_active = True
+
+    async def send_text_delta(self, text, *, flush=False):
+        self.text_deltas.append((text, flush))
+        self.audio_ready.set()
+
+    async def finish_utterance(self):
+        self.finished = True
+        self.generation_active = False
+        self.done.set()
+
+    async def audio_chunks(self):
+        await self.audio_ready.wait()
+        yield b"\x01\x00" * 320
+        await self.done.wait()
+
+    async def interrupt(self):
+        self.interrupted = True
+        self.generation_active = False
+        self.done.set()
+
+    async def close(self):
+        self.connected = False
 
 
 class FakeUrlResponse:
@@ -300,6 +344,201 @@ class ElevenLabsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(captured["body"]["language_code"], "ru")
         self.assertEqual(captured["body"]["text"], "Привет")
         self.assertEqual(captured["timeout"], 12)
+
+    async def test_inbound_guarded_exposes_consult_tool_and_uses_exact_first_message(self):
+        fake_ws = FakeWebSocket()
+        captured = {}
+        original_connect = bridge_mod.websockets.connect
+
+        async def fake_connect(url, *, additional_headers, **kwargs):
+            captured["url"] = url
+            return fake_ws
+
+        bridge_mod.websockets.connect = fake_connect
+        try:
+            bridge = bridge_mod.TextRealtimeElevenLabsBridge(
+                call_id="11111111-1111-4111-8111-111111111111",
+                session={
+                    "direction": "inbound",
+                    "consult": {"mode": "guarded"},
+                    "firstMessage": "Здравствуйте, я личный ассистент Виталия. Чем могу помочь?",
+                    "task": "Прими входящий звонок и выясни цель обращения.",
+                    "language": "ru",
+                },
+                audio_type=0x10,
+                payload_len=320,
+                writer=None,
+                openai_api_key="test-openai-key",
+                realtime_model="gpt-realtime",
+                tts_client=FakeTtsClient(),
+                store=DummyStore(),
+                consult_url="http://127.0.0.1:18776/voice/consult",
+            )
+            await bridge.connect()
+        finally:
+            bridge_mod.websockets.connect = original_connect
+
+        session_update = fake_ws.sent[0]["session"]
+        self.assertEqual([tool["name"] for tool in session_update["tools"]], ["consult_openclaw"])
+        self.assertEqual(session_update["tool_choice"], "auto")
+        first_response = fake_ws.sent[1]["response"]["instructions"]
+        self.assertIn("Здравствуйте, я личный ассистент Виталия. Чем могу помочь?", first_response)
+        self.assertNotIn("голосовой агент", first_response.lower())
+
+    async def test_openai_guarded_consult_posts_once_returns_output_and_resumes(self):
+        store = DummyStore()
+        bridge = bridge_mod.TextRealtimeElevenLabsBridge(
+            call_id="11111111-1111-4111-8111-111111111111",
+            session={"direction": "inbound", "consult": {"mode": "guarded"}},
+            audio_type=0x10,
+            payload_len=320,
+            writer=None,
+            openai_api_key="test-openai-key",
+            realtime_model="gpt-realtime",
+            tts_client=FakeTtsClient(),
+            store=store,
+            consult_url="http://127.0.0.1:18776/voice/consult",
+        )
+        bridge.ws = FakeWebSocket()
+
+        with patch.object(
+            bridge_mod,
+            "_post_consult_request",
+            AsyncMock(return_value={"ok": True, "answer": "Передайте, что Виталий перезвонит вечером."}),
+        ) as post_mock:
+            await bridge._handle_consult_function_call(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "name": "consult_openclaw",
+                    "call_id": "call-consult-1",
+                    "arguments": json.dumps({"question": "Когда Виталий сможет перезвонить?"}, ensure_ascii=False),
+                }
+            )
+            await bridge._handle_consult_function_call(
+                {
+                    "type": "response.function_call_arguments.done",
+                    "name": "consult_openclaw",
+                    "call_id": "call-consult-2",
+                    "arguments": json.dumps({"question": "Повторный вопрос"}, ensure_ascii=False),
+                }
+            )
+
+        self.assertEqual(post_mock.await_count, 1)
+        sent = bridge.ws.sent
+        output = next(event for event in sent if event.get("type") == "conversation.item.create")
+        self.assertEqual(output["item"]["type"], "function_call_output")
+        self.assertEqual(output["item"]["call_id"], "call-consult-1")
+        self.assertIn("перезвонит вечером", output["item"]["output"])
+        self.assertTrue(any(event.get("type") == "response.create" for event in sent))
+        self.assertTrue(any(item.get("consultAudit", {}).get("status") == "success" for item in store.patches))
+
+    async def test_genvoice_bridge_streams_openai_text_deltas_before_response_done(self):
+        tts = FakeGenVoiceClient()
+        bridge = bridge_mod.TextRealtimeGenVoiceBridge(
+            call_id="11111111-1111-4111-8111-111111111111",
+            session={"task": "Поздоровайся.", "language": "ru"},
+            audio_type=0x10,
+            payload_len=320,
+            writer=None,
+            openai_api_key="test-openai-key",
+            realtime_model="gpt-realtime",
+            tts_client=tts,
+            store=DummyStore(),
+        )
+        bridge.ws = FakeWebSocket(
+            [
+                {"type": "response.created"},
+                {"type": "response.output_text.delta", "delta": "Здравствуйте, "},
+                {"type": "response.output_text.delta", "delta": "чем могу помочь?"},
+                {"type": "response.output_text.done", "text": "Здравствуйте, чем могу помочь?"},
+                {"type": "response.done"},
+            ]
+        )
+
+        await tts.connect()
+        await bridge.receive_realtime()
+        await asyncio.wait_for(bridge.genvoice_audio_task, timeout=1.0)
+
+        self.assertEqual([item[0] for item in tts.text_deltas], ["Здравствуйте, ", "чем могу помочь?"])
+        self.assertTrue(tts.finished)
+        first_chunk = await bridge.out_q.get()
+        second_chunk = await bridge.out_q.get()
+        self.assertEqual(first_chunk + second_chunk, b"\x01\x00" * 320)
+        self.assertEqual(bridge.transcript[-1]["text"], "Здравствуйте, чем могу помочь?")
+
+    async def test_genvoice_barge_in_interrupts_audio_without_canceling_inactive_openai_response(self):
+        tts = FakeGenVoiceClient()
+        bridge = bridge_mod.TextRealtimeGenVoiceBridge(
+            call_id="11111111-1111-4111-8111-111111111111",
+            session={"task": "Проверка.", "language": "ru"},
+            audio_type=0x10,
+            payload_len=320,
+            writer=None,
+            openai_api_key="test-openai-key",
+            realtime_model="gpt-realtime",
+            tts_client=tts,
+            store=DummyStore(),
+        )
+        bridge.ws = FakeWebSocket([])
+        bridge.realtime_response_active = False
+        bridge._genvoice_utterance_started = True
+        tts.generation_active = True
+        await bridge.out_q.put(b"queued-audio")
+
+        await bridge._barge_in()
+
+        self.assertTrue(tts.interrupted)
+        self.assertTrue(bridge.out_q.empty())
+        sent = [json.loads(item) for item in bridge.ws.sent]
+        self.assertNotIn("response.cancel", [item.get("type") for item in sent])
+
+    async def test_missing_session_can_be_created_only_from_active_phone_duty(self):
+        duty = {
+            "active": True,
+            "dutyId": "duty-1",
+            "ownerName": "Виталий",
+            "briefing": "Узнать цель звонка, без обещаний от имени владельца.",
+            "caller": "test-caller",
+        }
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(
+            bridge_mod, "fetch_active_phone_duty", AsyncMock(return_value=duty)
+        ):
+            session = await bridge_mod.handle_inbound_call(
+                call_id="11111111-1111-4111-8111-111111111111",
+                control_url="http://127.0.0.1:18776/voice/phone-duty",
+                session_dir=pathlib.Path(tmp),
+                timeout=2.0,
+            )
+            saved = json.loads((pathlib.Path(tmp) / "11111111-1111-4111-8111-111111111111.json").read_text())
+
+        self.assertEqual(session["direction"], "inbound")
+        self.assertEqual(session["consult"]["mode"], "guarded")
+        self.assertIn("личный ассистент", session["firstMessage"].lower())
+        self.assertNotIn("голосовой", session["firstMessage"].lower())
+        self.assertEqual(saved["callId"], session["callId"])
+
+    async def test_close_posts_authenticated_bridge_completion_event(self):
+        store = DummyStore()
+        bridge = bridge_mod.TextRealtimeElevenLabsBridge(
+            call_id="11111111-1111-4111-8111-111111111111",
+            session={},
+            audio_type=0x10,
+            payload_len=320,
+            writer=None,
+            openai_api_key="test-openai-key",
+            realtime_model="gpt-realtime",
+            tts_client=FakeTtsClient(),
+            store=store,
+            bridge_events_url="http://127.0.0.1:18776/voice/bridge-events",
+        )
+        bridge._post_bridge_event = AsyncMock()
+        await bridge.close(status="completed")
+        bridge._post_bridge_event.assert_awaited_once()
+        self.assertIsNotNone(bridge._post_bridge_event.await_args)
+        payload = bridge._post_bridge_event.await_args.args[0]
+        self.assertEqual(payload["type"], "call.completed")
+        self.assertEqual(payload["callId"], bridge.call_id)
 
 
 if __name__ == "__main__":

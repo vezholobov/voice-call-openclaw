@@ -62,8 +62,8 @@ docker exec <bot> openclaw plugins export novofon-voice-call \
 ## Roll-forward if the bridge breaks the WAV path
 
 1. Stop the active bridge (`systemctl stop audiosocket-bridge.service`, `systemctl stop audiosocket-bridge-elevenlabs.service`, or `systemctl stop audiosocket-bridge-elevenlabs-agent.service`).
-2. Check the `.env`: v1 needs `OPENAI_API_KEY`; v2 needs both `OPENAI_API_KEY` and `ELEVENLABS_API_KEY`; v2.7 needs `ELEVENLABS_AGENT_ID` and usually `ELEVENLABS_API_KEY`.
-3. Rerun `python3 bridge/test_audiosocket_bridge.py -v` for v1, `python3 bridge/test_audiosocket_bridge_elevenlabs.py -v` for v2, or `python3 bridge/test_audiosocket_bridge_elevenlabs_agent.py -v` for v2.7.
+2. Check the `.env`: v1 needs `OPENAI_API_KEY`; v2 always needs `OPENAI_API_KEY` and additionally either `ELEVENLABS_API_KEY` (`TTS_PROVIDER=elevenlabs`) or `GENVOICE_API_KEY` + `GENVOICE_VOICE_ID` (`TTS_PROVIDER=genvoice`); v2.7 needs `ELEVENLABS_AGENT_ID` and usually `ELEVENLABS_API_KEY`.
+3. Rerun `python3 -m unittest discover -s bridge -p 'test_*.py' -v`.
 4. Try dry-run path: a 16-byte hex UUID handshake against `127.0.0.1:8090` must produce `0x10` audio frames back. Tests cover this regression.
 
 ## ElevenLabs v2 quick facts
@@ -73,6 +73,15 @@ docker exec <bot> openclaw plugins export novofon-voice-call \
 - `eleven_turbo_v2_5` is also cheap/fast; use it if Flash misbehaves on a voice.
 - `eleven_multilingual_v2` is higher-quality but slower and 2x the Flash character cost.
 - Native Russian male library voices require a paid ElevenLabs plan/API permission. The free test key can use the premade male `Eric` (`cjVigY5qzO86Huf0OWal`) but library voice `Egor` returned HTTP 402.
+
+## GenVoice v2 quick facts
+
+- Set `TTS_PROVIDER=genvoice`; OpenAI Realtime remains responsible for STT, VAD, dialog, and function calling.
+- The transport connects to `wss://api.genvoice.ru/v1/api/tts/stream`, waits for `session.created`, streams OpenAI text deltas as `text.chunk`, and forwards decoded `audio.chunk` PCM to AudioSocket.
+- Production defaults: `pcm_8000`, voice Артём `66cec8e5-c020-411a-996f-da7208baead1`, speed `1.0`, first/subsequent thresholds `50/80`, inactivity timeout `180` seconds.
+- Barge-in clears queued AudioSocket frames, interrupts GenVoice, drains in-flight chunks without playing them, and cancels OpenAI only when a response is still active.
+- Store `GENVOICE_API_KEY` only in a mode `0600` env file. Never place it in the repository or systemd unit text.
+- Fast rollback: stop the disabled v2/GenVoice unit and start `audiosocket-bridge.service`; the active v2.7 code and env remain unchanged.
 
 ## ElevenLabs v2.7 quick facts
 
