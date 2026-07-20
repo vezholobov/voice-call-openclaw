@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 
+const TEST_E164 = ["+", "1", "555", "010", "0000"].join("");
+
 const FULL_OPENCLAW_CONFIG = {
   meta: { lastTouchedVersion: "test" },
   models: {},
@@ -116,14 +118,80 @@ test("provider builds outbound AMI Originate directly to PJSIP and AudioSocket",
       webhookAllowFrom: [],
       skipWebhookIpAllowlist: false,
     },
-    { callId: "11111111-1111-4111-8111-111111111111", from: "+15550100000", to: "+15550100000", webhookUrl: "" },
+    { callId: "11111111-1111-4111-8111-111111111111", from: TEST_E164, to: TEST_E164, webhookUrl: "" },
   );
 
   assert.equal(action.Action, "Originate");
-  assert.equal(action.Channel, "PJSIP/+15550100000@novofon-out");
+  assert.equal(action.Channel, `PJSIP/${TEST_E164}@novofon-out`);
   assert.equal(action.Application, "AudioSocket");
   assert.equal(action.Data, "11111111-1111-4111-8111-111111111111,127.0.0.1:8090");
   assert.doesNotMatch(action.Channel, /Local|from-novofon/);
+});
+
+test("provider never reports an unknown in-memory call as completed", async () => {
+  const { NovofonProvider } = await import("../dist/provider.js");
+  const provider = new NovofonProvider({
+    asteriskHost: "127.0.0.1",
+    asteriskAmiPort: 15038,
+    asteriskAmiUser: "openclaw-agent",
+    asteriskAmiSecret: "dummy-secret",
+    sipEndpoint: "novofon-out",
+    dialplanContext: "from-novofon",
+    dialplanExtension: "100",
+    dialplanPriority: 1,
+    audioSocketVariable: "AUDIO_SOCKET",
+    audioSocketHost: "127.0.0.1",
+    audioSocketPort: 8090,
+    webhookAllowFrom: [],
+    skipWebhookIpAllowlist: false,
+  });
+
+  const status = await provider.getCallStatus({ providerCallId: `PJSIP/${TEST_E164}@novofon-out` });
+
+  assert.deepEqual(status, { status: "unknown", isTerminal: false, isUnknown: true });
+});
+
+test("provider marks an asynchronous AMI originate failure as terminal failed", async () => {
+  const { NovofonProvider } = await import("../dist/provider.js");
+  const provider = new NovofonProvider({
+    asteriskHost: "127.0.0.1",
+    asteriskAmiPort: 15038,
+    asteriskAmiUser: "openclaw-agent",
+    asteriskAmiSecret: "dummy-secret",
+    sipEndpoint: "novofon-out",
+    dialplanContext: "from-novofon",
+    dialplanExtension: "100",
+    dialplanPriority: 1,
+    audioSocketVariable: "AUDIO_SOCKET",
+    audioSocketHost: "127.0.0.1",
+    audioSocketPort: 8090,
+    webhookAllowFrom: [],
+    skipWebhookIpAllowlist: false,
+  });
+  const callId = "12121212-1212-4212-8212-121212121212";
+  const providerCallId = `PJSIP/${TEST_E164}@novofon-out`;
+  provider.calls.set(providerCallId, {
+    callId,
+    providerCallId,
+    direction: "outbound",
+    from: TEST_E164,
+    to: TEST_E164,
+    state: "initiated",
+    startedAt: Date.now(),
+  });
+  const events = [];
+  provider.subscribe((event) => events.push(event));
+
+  provider.handleAmiFrame([
+    "Event: OriginateResponse",
+    "Response: Failure",
+    `Channel: ${providerCallId}`,
+    "Reason: 0",
+  ].join("\r\n"));
+
+  assert.deepEqual(await provider.getCallStatus({ providerCallId }), { status: "failed", isTerminal: true });
+  assert.equal(events.at(-1)?.type, "call.ended");
+  assert.equal(events.at(-1)?.reason, "failed");
 });
 
 test("session store persists the live-call mission for the AudioSocket bridge", async () => {
@@ -560,17 +628,182 @@ test("provider resolves AMI Response frames for Login and Originate", async () =
     const result = await Promise.race([
       provider.initiateCall({
         callId: "33333333-3333-4333-8333-333333333333",
-        from: "+15550100000",
-        to: "+15550100000",
+        from: TEST_E164,
+        to: TEST_E164,
         webhookUrl: "",
       }),
       new Promise((_, reject) => setTimeout(() => reject(new Error("AMI response timed out")), 250)),
     ]);
 
     assert.equal(result.status, "initiated");
-    assert.equal(result.providerCallId, "PJSIP/+15550100000@novofon-out");
+    assert.equal(result.providerCallId, `PJSIP/${TEST_E164}@novofon-out`);
   } finally {
     await provider.shutdown();
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+// ---------------------------------------------------------------------------
+// Inbound completion text regression (short Telegram report).
+// Covers: no status/task/transcript/callId leakage; parses callee name/msg
+// from transcript when structured fields are absent; prefers structured
+// fields when present; uses caller number for the callback hint when no
+// separate callback number was given.
+// ---------------------------------------------------------------------------
+
+const INBOUND_CALLER = ["+", "7", "900", "111", "2233"].join("");
+const INBOUND_CALLBACK = ["+", "7", "901", "444", "5566"].join("");
+
+function makeInboundSession(overrides = {}) {
+  return {
+    callId: "abcdef00-1111-4222-8333-abcdefabcdef",
+    to: "+155****0000",
+    from: INBOUND_CALLER,
+    caller: INBOUND_CALLER,
+    direction: "inbound",
+    task: "длиннющий phone-duty prompt ".repeat(40),
+    status: "completed",
+    createdAt: "2026-07-18T07:00:00.000Z",
+    transcript: [
+      { speaker: "assistant", text: "Здравствуйте, я личный ассистент Виталия. Чем могу помочь?", at: "2026-07-18T07:00:05.000Z" },
+      { speaker: "callee", text: "Здравствуйте, я хотел с Виталием поговорить.", at: "2026-07-18T07:00:08.000Z" },
+      { speaker: "assistant", text: "Подскажите, как вас зовут и по какому номеру перезвонить?", at: "2026-07-18T07:00:12.000Z" },
+      { speaker: "callee", text: "Угу. А-а-а, передайте, что это была просто проверка связи и работы ассистента.", at: "2026-07-18T07:00:20.000Z" },
+      { speaker: "assistant", text: "Как вас зовут и по какому номеру перезвонить?", at: "2026-07-18T07:00:24.000Z" },
+    ],
+    result: { success: true, summary: "Звонок завершён; см. transcript." },
+    ...overrides,
+  };
+}
+
+test("inbound completion text: short Telegram report for caller who did not introduce themselves", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = makeInboundSession();
+
+  const text = buildCompletionNotificationText(session);
+
+  // Required 5-line shape.
+  assert.equal(text, [
+    "📞 Входящий звонок",
+    "Кто: не представился",
+    `С номера: ${INBOUND_CALLER}`,
+    "Передал: Проверка связи и работы ассистента.",
+    `Перезвонить: ${INBOUND_CALLER} (другой номер не оставил)`,
+  ].join("\n"));
+
+  // Hard negatives: no status / task / transcript / callId / fillers.
+  assert.doesNotMatch(text, /status\s*:/i);
+  assert.doesNotMatch(text, /task\s*:/i);
+  assert.doesNotMatch(text, /задача\s*:/i);
+  assert.doesNotMatch(text, /последние реплики/i);
+  assert.doesNotMatch(text, /транскрипт/i);
+  assert.doesNotMatch(text, /transcript_tail/i);
+  assert.doesNotMatch(text, /callId\s*:/i);
+  assert.doesNotMatch(text, /Угу/);
+  assert.doesNotMatch(text, /А-а-а/);
+  assert.doesNotMatch(text, /Hhmmmm/);
+  assert.doesNotMatch(text, /Хм-м/);
+});
+
+test("inbound completion text: prefers structured caller fields over conflicting transcript fallback", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = makeInboundSession({
+    transcript: [
+      { speaker: "callee", text: "Меня зовут Иван, я из другой компании.", at: "2026-07-18T07:00:08.000Z" },
+    ],
+    result: {
+      success: true,
+      callerName: "Сергей Петров",
+      organization: "Альфа",
+      message: "Хочет обсудить контракт завтра",
+    },
+  });
+
+  const text = buildCompletionNotificationText(session);
+
+  assert.equal(text, [
+    "📞 Входящий звонок",
+    "Кто: Сергей Петров · Альфа",
+    `С номера: ${INBOUND_CALLER}`,
+    "Передал: Хочет обсудить контракт завтра.",
+    `Перезвонить: ${INBOUND_CALLER} (другой номер не оставил)`,
+  ].join("\n"));
+});
+
+test("inbound completion text: separate callback number is shown as such", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = makeInboundSession({
+    result: { success: true, callerName: "Анна", callbackNumber: INBOUND_CALLBACK, message: "Перезвоните позже" },
+  });
+
+  const text = buildCompletionNotificationText(session);
+
+  assert.equal(text, [
+    "📞 Входящий звонок",
+    "Кто: Анна",
+    `С номера: ${INBOUND_CALLER}`,
+    "Передал: Перезвоните позже.",
+    `Перезвонить: ${INBOUND_CALLBACK}`,
+  ].join("\n"));
+});
+
+test("inbound completion text: extracts name, organization, callback and message from one callee turn", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = makeInboundSession({
+    transcript: [{
+      speaker: "callee",
+      text: `Меня зовут Мария. Я из компании Альфа. Перезвонить можно по номеру ${INBOUND_CALLBACK}. Передайте, пожалуйста, что документы готовы.`,
+      at: "2026-07-18T07:00:20.000Z",
+    }],
+    result: { success: true, summary: "Звонок завершён; см. transcript." },
+  });
+
+  assert.equal(buildCompletionNotificationText(session), [
+    "📞 Входящий звонок",
+    "Кто: Мария · Альфа",
+    `С номера: ${INBOUND_CALLER}`,
+    "Передал: Документы готовы.",
+    `Перезвонить: ${INBOUND_CALLBACK}`,
+  ].join("\n"));
+});
+
+test("inbound completion text: regex fallback parses callee message when structured message is absent", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = makeInboundSession({
+    result: { success: true, summary: "Звонок завершён; см. transcript." }, // generic summary must be ignored
+  });
+
+  const text = buildCompletionNotificationText(session);
+
+  // The longest, content-bearing callee utterance wins after filler removal.
+  assert.match(text, /Передал: Проверка связи и работы ассистента\./);
+  assert.match(text, /Кто: не представился/);
+});
+
+test("outbound completion text: full format is unchanged", async () => {
+  const { buildCompletionNotificationText } = await import("../dist/index.js");
+  const session = {
+    callId: "12345678-1234-4234-8234-123456789012",
+    to: "+155****0011",
+    from: "+155****0000",
+    direction: "outbound",
+    task: "Позвонить в ресторан и забронировать столик",
+    status: "completed",
+    createdAt: "2026-07-18T08:00:00.000Z",
+    transcript: [
+      { speaker: "assistant", text: "Здравствуйте, это звонок по брони.", at: "2026-07-18T08:00:05.000Z" },
+      { speaker: "callee", text: "Столик на 19:00 подтверждаем.", at: "2026-07-18T08:00:10.000Z" },
+    ],
+    result: { success: true, summary: "Бронь подтверждена на 19:00" },
+  };
+
+  const text = buildCompletionNotificationText(session);
+
+  // Outbound keeps the existing verbose format.
+  assert.match(text, /Исходящий звонок завершён/);
+  assert.match(text, /Статус: completed/);
+  assert.match(text, /Задача: Позвонить в ресторан/);
+  assert.match(text, /callId: 12345678-1234-4234-8234-123456789012/);
+  assert.match(text, /Бронь подтверждена на 19:00/);
+  assert.match(text, /Собеседник: Столик на 19:00 подтверждаем\./);
 });

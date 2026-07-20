@@ -540,6 +540,26 @@ class ElevenLabsBridgeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(payload["type"], "call.completed")
         self.assertEqual(payload["callId"], bridge.call_id)
 
+    async def test_bridge_completion_timeout_covers_direct_telegram_delivery_latency(self):
+        captured = {}
+        original_urlopen = bridge_mod.urllib.request.urlopen
+
+        def fake_urlopen(request, timeout):
+            captured["url"] = request.full_url
+            captured["timeout"] = timeout
+            return FakeUrlResponse([b"{}"])
+
+        bridge_mod.urllib.request.urlopen = fake_urlopen
+        try:
+            bridge = self.make_bridge(store=DummyStore())
+            bridge.bridge_events_url = "http://127.0.0.1:18776/voice/bridge-events"
+            await bridge._post_bridge_event({"type": "call.completed", "callId": bridge.call_id})
+        finally:
+            bridge_mod.urllib.request.urlopen = original_urlopen
+
+        self.assertEqual(captured["url"], "http://127.0.0.1:18776/voice/bridge-events")
+        self.assertEqual(captured["timeout"], 15.0)
+
 
 if __name__ == "__main__":
     unittest.main()

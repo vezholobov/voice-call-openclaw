@@ -32,7 +32,7 @@ allowed_values = {
     'args.openai_api_key','self.config.asteriskAmiSecret!','this.config.asteriskAmiSecret!',
 }
 allowed_phones = {'+15550100000','+15550100001','15550100000','15550100001'}
-allowed_ips = {'0.0.0.0','127.0.0.1','255.255.255.255'}
+allowed_ips = {'0.0.0.0','127.0.0.1','255.255.255.255','1.1.1.1','9.9.9.9'}
 identifier_value = re.compile(r'^[A-Za-z_][A-Za-z0-9_.!]*$')
 
 def is_allowed_ip(s: str) -> bool:

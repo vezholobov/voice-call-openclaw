@@ -7,6 +7,14 @@ services:
     container_name: voice-call-asterisk
     restart: unless-stopped
     network_mode: host   # SIP/RTP need host networking; Docker bridge NAT breaks SDP/RTP.
+    # Keep SIP DNS lookup below PJSIP's transaction timeout even when the
+    # host's first resolver is stale or belongs to a disconnected VPN.
+    dns:
+      - ${ASTERISK_DNS_PRIMARY:-1.1.1.1}
+      - ${ASTERISK_DNS_FALLBACK:-9.9.9.9}
+    dns_opt:
+      - timeout:1
+      - attempts:2
     cap_add:
       - NET_ADMIN
     volumes:

@@ -193,6 +193,14 @@ export class NovofonProvider implements VoiceCallProvider {
 
   private handleAmiFrame(frame: string): void {
     const fields = this.parseAmiFields(frame);
+    // AMI event frames such as OriginateResponse legitimately contain both
+    // Event and Response. Event semantics must win; otherwise asynchronous
+    // originate failures are swallowed as unmatched action responses.
+    if (fields.event) {
+      this.events.emit("raw", fields as AmiEvent);
+      this.handleAmiEvent(fields as AmiEvent);
+      return;
+    }
     if (fields.response) {
       const actionId = fields.actionid;
       if (actionId && this.pendingActions.has(actionId)) {
@@ -204,11 +212,6 @@ export class NovofonProvider implements VoiceCallProvider {
         });
         this.pendingActions.delete(actionId);
       }
-      return;
-    }
-    if (fields.event) {
-      this.events.emit("raw", fields as AmiEvent);
-      this.handleAmiEvent(fields as AmiEvent);
     }
   }
 
@@ -310,6 +313,22 @@ export class NovofonProvider implements VoiceCallProvider {
         }
         break;
       }
+      case "OriginateResponse": {
+        if ((evt.Response ?? "").toLowerCase() !== "failure") break;
+        const known = this.matchByChannel(evt.Channel);
+        if (!known) break;
+        known.state = "ended";
+        known.endedReason = "failed";
+        this.emitNormalized({
+          id: crypto.randomUUID(),
+          callId: known.callId,
+          providerCallId: known.providerCallId,
+          timestamp: Date.now(),
+          type: "call.ended",
+          reason: "failed",
+        });
+        break;
+      }
       case "Hangup": {
         const known = this.matchByChannel(evt.Channel);
         if (!known) return;
@@ -323,7 +342,6 @@ export class NovofonProvider implements VoiceCallProvider {
           type: "call.ended",
           reason: known.endedReason,
         });
-        this.calls.delete(known.providerCallId);
         break;
       }
       case "DTMF": {
@@ -628,11 +646,15 @@ export class NovofonProvider implements VoiceCallProvider {
 
   async getCallStatus(input: GetCallStatusInput): Promise<GetCallStatusResult> {
     if (!this.calls.has(input.providerCallId)) {
-      return { status: "completed", isTerminal: true };
+      return { status: "unknown", isTerminal: false, isUnknown: true };
     }
     const call = this.calls.get(input.providerCallId)!;
     if (call.state === "ended") {
-      return { status: "completed", isTerminal: true };
+      const successfulReasons: EndReason[] = ["completed", "hangup-user", "hangup-bot"];
+      return {
+        status: call.endedReason && !successfulReasons.includes(call.endedReason) ? "failed" : "completed",
+        isTerminal: true,
+      };
     }
     return { status: call.state, isTerminal: false };
   }

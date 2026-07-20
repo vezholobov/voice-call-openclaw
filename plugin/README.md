@@ -37,6 +37,7 @@ reject TypeScript-only packages.
 ```bash
 docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/var/lib/openclaw/
 docker exec openclaw-bot-N openclaw plugins install /var/lib/openclaw/openclaw-novofon-voice-call-*.tgz --force
+docker exec -u 0 openclaw-bot-N chown -R root:root /home/node/.openclaw/extensions/novofon-voice-call
 docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
 docker restart openclaw-bot-N
 ```
@@ -110,6 +111,13 @@ from replaying historical calls. New terminal calls are never considered
 delivered until a Telegram ACK is stored. `/voice/bridge-events` returns
 `409 call_not_terminal` when the bridge event arrives before terminal session
 state is visible.
+
+Inbound completions use a separate compact five-line report: caller name and
+optional organization, masked/supplied Caller ID, the message, and callback
+number. The formatter prefers structured `result` fields, falls back to a
+bounded deterministic transcript extraction, and never includes phone-duty
+briefing, status diagnostics, transcript tails, or `callId`. Outbound reports
+retain the detailed diagnostic format.
 
 Regression coverage includes concurrent deduplication, failure/retry, route
 fallback, malformed chat IDs, terminal-state enforcement, and orphan recovery.

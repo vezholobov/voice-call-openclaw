@@ -500,11 +500,291 @@ export function resolveCompletionTelegramRoute(
   return candidates.length === 1 ? candidates[0] : undefined;
 }
 
+// Fillers / hesitations that the phone-duty callees pepper into Russian
+// transcripts. None of these carry message intent; strip them before
+// scoring callee utterances. Each entry is matched repeatedly at the start
+// of the (already whitespace-normalised) utterance until no more progress
+// is made.
+const TRANSCRIPT_FILLERS = [
+  /^(?:угу|ну+|хм+(?:-м+)?|э+(?:-э+)*|а-(?:а-?)+|м-м+|эм+|h+m+|e+m+|okay|well|да)(?:[,.\s]+|$)/iu,
+];
+
+// Trailing/leading connector noise that survives filler stripping (e.g.
+// "-а, передайте..." after removing "А-а-а,"). One pass after filler removal.
+const LEADING_NOISE = [
+  /^[-,.\s]+/g,
+  /^(?:а|э|и|ну|да|нет)[,.\s]+/iu,
+];
+
+const GENERIC_COMPLETION_SUMMARIES = new Set([
+  "Звонок завершён; см. transcript.",
+  "Звонок завершён. См. transcript.",
+  "Звонок завершён.",
+  "Звонок завершился ошибкой.",
+]);
+
+function cleanUtterance(text: string): string {
+  let cleaned = text.replace(/\s+/g, " ").trim();
+  cleaned = cleaned.replace(/[\s.]+$/g, "");
+  // Phase 1: known fillers (loop until no progress).
+  for (let i = 0; i < 4; i += 1) {
+    const before = cleaned;
+    for (const filler of TRANSCRIPT_FILLERS) {
+      cleaned = cleaned.replace(filler, "");
+      cleaned = cleaned.replace(/\s+/g, " ").trim();
+    }
+    if (cleaned === before) break;
+  }
+  // Phase 2: residual leading noise after filler removal.
+  for (let i = 0; i < 4; i += 1) {
+    const before = cleaned;
+    for (const noise of LEADING_NOISE) {
+      cleaned = cleaned.replace(noise, "");
+      cleaned = cleaned.replace(/\s+/g, " ").trim();
+    }
+    if (cleaned === before) break;
+  }
+  return cleaned;
+}
+
+// Wrapper phrases that callers use to convey an indirect message. The
+// payload after the wrapper is what we want to surface; the wrapper itself
+// is delivery scaffolding, not message content.
+const MESSAGE_WRAPPER_PATTERNS: RegExp[] = [
+  /^(?:просто\s+)?передайте[,:\s]+(?:что\s+(?:это\s+(?:была|был|просто)?\s*|лишь\s+|просто\s+)?)?(.{12,})$/iu,
+  /^(?:можете\s+)?сказать[,:\s]+(?:что\s+)?(.{12,})$/iu,
+  /^(?:попросите\s+)?(?:его|её|ее)\s+(?:что\s+)?(.{12,})$/iu,
+  /^(?:я\s+)?(?:просто\s+)?хотел\s+(?:сказать|сообщить|передать)[,:\s]+(?:что\s+)?(.{12,})$/iu,
+];
+
+// Lead-in hedges that survive wrapper removal but are still not the message
+// itself ("просто X", "это X", "это было X", "лишь X").
+const MESSAGE_LEADIN_HEDGES: RegExp[] = [
+  /^просто\s+/iu,
+  /^это\s+(?:была|был|просто)\s+/iu,
+  /^это\s+/iu,
+  /^лишь\s+/iu,
+];
+
+function normalizeMessage(text: string): string {
+  let inner = text.trim().replace(/\s+/g, " ");
+  // Strip leading/trailing punctuation and dashes.
+  inner = inner.replace(/^[\s,\-.]+/, "").replace(/[\s,\-.]+$/, "");
+  if (!inner) return inner;
+  // Capitalise the first letter so the message reads as a sentence.
+  inner = inner.charAt(0).toUpperCase() + inner.slice(1);
+  if (inner.length > 320) {
+    const prefix = inner.slice(0, 317);
+    const breakAt = prefix.lastIndexOf(" ");
+    inner = `${prefix.slice(0, breakAt > 220 ? breakAt : 317).trim()}…`;
+  }
+  // Ensure a single trailing period if the message ends with a letter or
+  // digit. Russian-style messages normally conclude with a period.
+  if (/[а-яёА-ЯЁa-zA-Z0-9]$/.test(inner)) inner = `${inner}.`;
+  return inner;
+}
+
+function stripMessageLeadins(text: string): string {
+  let inner = text.trim().replace(/\s+/g, " ");
+  for (let pass = 0; pass < 4; pass += 1) {
+    const before = inner;
+    for (const hedge of MESSAGE_LEADIN_HEDGES) {
+      inner = inner.replace(hedge, "").replace(/\s+/g, " ").trim();
+    }
+    if (inner === before) break;
+  }
+  return inner;
+}
+
+function unwrapMessageWrapper(text: string): string {
+  for (const pattern of MESSAGE_WRAPPER_PATTERNS) {
+    const match = text.match(pattern);
+    if (match?.[1]) {
+      const inner = stripMessageLeadins(match[1].replace(/^[,\s.\-]+/, ""));
+      if (inner.length >= 12) return normalizeMessage(inner);
+    }
+  }
+  return text;
+}
+
+function isGenericCompletionSummary(text: string | undefined): boolean {
+  if (!text) return true;
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return GENERIC_COMPLETION_SUMMARIES.has(trimmed);
+}
+
+const NAME_INTRO_PATTERNS: RegExp[] = [
+  // "Меня зовут Иван", "зовут меня Иван", "Я Иван Петров", "Это Сергей из Яндекса"
+  /(?:[мМ]еня\s+[зЗ]овут|[зЗ]овут\s+[мМ]еня)\s+([А-ЯЁA-Z][а-яёa-z]+(?:\s+[А-ЯЁA-Z][а-яёa-z]+){0,2})/u,
+  /[яЯ]\s+([А-ЯЁA-Z][а-яёa-z]+(?:\s+[А-ЯЁA-Z][а-яёa-z]+){0,2})/u,
+  /[эЭ]то\s+([А-ЯЁA-Z][а-яёa-z]+(?:\s+[А-ЯЁA-Z][а-яёa-z]+){0,2})/u,
+];
+
+function looksLikePhoneLike(raw: string): boolean {
+  const digits = raw.replace(/\D/g, "");
+  if (digits.length < 7 || digits.length > 15) return false;
+  // Must start with + or a digit, allow spaces, dashes, parentheses.
+  return /^[+]?[\d][\d\s\-()]*$/.test(raw);
+}
+
+function extractCallerName(transcript: Array<{ speaker: string; text: string }> | undefined): string | undefined {
+  if (!transcript) return undefined;
+  for (const item of transcript) {
+    if (item.speaker !== "callee") continue;
+    const cleaned = cleanUtterance(item.text);
+    for (const pattern of NAME_INTRO_PATTERNS) {
+      const match = cleaned.match(pattern);
+      if (match?.[1]) return match[1].trim();
+    }
+  }
+  return undefined;
+}
+
+function extractOrganization(transcript: Array<{ speaker: string; text: string }> | undefined): string | undefined {
+  if (!transcript) return undefined;
+  const pattern = /(?:компания|организация|из\s+компании)\s+[«"']?([^,.;\n»"']{2,60})/iu;
+  for (const item of transcript) {
+    if (item.speaker !== "callee") continue;
+    const match = cleanUtterance(item.text).match(pattern);
+    if (match?.[1]) return match[1].trim();
+  }
+  return undefined;
+}
+
+function extractCallbackNumber(
+  transcript: Array<{ speaker: string; text: string }> | undefined,
+  ownNumbers: Set<string>,
+): string | undefined {
+  if (!transcript) return undefined;
+  // Look for explicit phrasing first ("перезвоните по <номер>", "номер такой-то <номер>",
+  // "звоните на <номер>"), then any phone-like token that is NOT the caller line.
+  const patterns: RegExp[] = [
+    /(?:перезвоните|перезвонить|звоните|на\s+номер|номер\s+(?:такой[-\s]?то|такой))[:\s]+([+]?[\d][\d\s\-()]{6,})/gi,
+    /(?:по\s+номеру|номер)[:\s]+([+]?[\d][\d\s\-()]{6,})/gi,
+  ];
+  for (const pattern of patterns) {
+    for (const item of transcript) {
+      if (item.speaker !== "callee") continue;
+      const matches = item.text.matchAll(pattern);
+      for (const match of matches) {
+        const candidate = (match[1] ?? "").trim();
+        if (!looksLikePhoneLike(candidate)) continue;
+        const digits = candidate.replace(/\D/g, "");
+        if ([...ownNumbers].some((n) => n.replace(/\D/g, "") === digits)) continue;
+        return candidate;
+      }
+    }
+  }
+  // Fallback: any phone-like token in callee utterances that differs from the caller line.
+  for (const item of transcript) {
+    if (item.speaker !== "callee") continue;
+    const tokens = item.text.match(/[+]?[\d][\d\s\-()]{6,}/g) ?? [];
+    for (const raw of tokens) {
+      const candidate = raw.trim();
+      if (!looksLikePhoneLike(candidate)) continue;
+      const digits = candidate.replace(/\D/g, "");
+      if ([...ownNumbers].some((n) => n.replace(/\D/g, "") === digits)) continue;
+      return candidate;
+    }
+  }
+  return undefined;
+}
+
+function extractMessage(
+  transcript: Array<{ speaker: string; text: string }> | undefined,
+  structuredMessage: string | undefined,
+  summary: string | undefined,
+): string | undefined {
+  // 1. Structured message field wins.
+  if (structuredMessage && structuredMessage.trim()) return normalizeMessage(structuredMessage);
+  // 2. Non-generic summary is the next-best fallback.
+  if (!isGenericCompletionSummary(summary)) return normalizeMessage(summary ?? "");
+  // 3. Deterministic transcript fallback. Prefer an explicit request to pass
+  //    something on, even when the caller gave their name/organization in the
+  //    same turn; otherwise use the longest substantive callee utterance.
+  if (!transcript) return undefined;
+  const explicitMessage = /(?:передайте|сообщите)(?:,\s*пожалуйста)?[\s,:-]+(?:что\s+)?(.+)$/iu;
+  for (const item of [...transcript].reverse()) {
+    if (item.speaker !== "callee") continue;
+    const match = cleanUtterance(item.text).match(explicitMessage);
+    if (match?.[1]) {
+      const message = stripMessageLeadins(match[1]);
+      if (message.length >= 3) return normalizeMessage(message);
+    }
+  }
+  let best: { length: number; text: string } | undefined;
+  for (const item of transcript) {
+    if (item.speaker !== "callee") continue;
+    const cleaned = cleanUtterance(item.text);
+    if (cleaned.length < 16) continue;
+    if (best === undefined || cleaned.length > best.length) {
+      best = { length: cleaned.length, text: cleaned };
+    }
+  }
+  if (!best) return undefined;
+  const unwrapped = unwrapMessageWrapper(best.text);
+  if (unwrapped === best.text) {
+    // Wrapper didn't apply; still normalise the cleaned utterance.
+    return normalizeMessage(unwrapped);
+  }
+  return unwrapped;
+}
+
+export interface InboundCallerInfo {
+  callerName?: string;
+  organization?: string;
+  callbackNumber?: string;
+  message?: string;
+}
+
+function extractInboundCallerInfo(session: CallSession): InboundCallerInfo {
+  const caller = session.caller || session.from || session.to;
+  const ownNumbers = new Set<string>();
+  if (caller) ownNumbers.add(caller);
+  if (session.from) ownNumbers.add(session.from);
+  if (session.to) ownNumbers.add(session.to);
+  const result = session.result ?? {};
+  return {
+    callerName: (typeof result.callerName === "string" && result.callerName.trim() ? result.callerName.trim() : undefined)
+      ?? extractCallerName(session.transcript),
+    organization: (typeof result.organization === "string" && result.organization.trim() ? result.organization.trim() : undefined)
+      ?? extractOrganization(session.transcript),
+    callbackNumber: (typeof result.callbackNumber === "string" && result.callbackNumber.trim() ? result.callbackNumber.trim() : undefined)
+      ?? extractCallbackNumber(session.transcript, ownNumbers),
+    message: extractMessage(session.transcript, result.message, result.summary),
+  };
+}
+
+export function buildInboundCompletionText(session: CallSession): string {
+  const callerNumber = session.caller || session.from || session.to || "";
+  const info = extractInboundCallerInfo(session);
+  const who = info.callerName || "не представился";
+  const whoLine = `Кто: ${who}${info.organization ? ` · ${info.organization}` : ""}`;
+  const sourceLine = callerNumber ? `С номера: ${callerNumber}` : "С номера: неизвестен";
+  const messageLine = info.message ? `Передал: ${info.message}` : "Передал: не оставил сообщение";
+  const callbackLine = info.callbackNumber
+    ? `Перезвонить: ${info.callbackNumber}`
+    : callerNumber
+      ? `Перезвонить: ${callerNumber} (другой номер не оставил)`
+      : "Перезвонить: номер не указан";
+  return [
+    "📞 Входящий звонок",
+    whoLine,
+    sourceLine,
+    messageLine,
+    callbackLine,
+  ].join("\n");
+}
+
 export function buildCompletionNotificationText(session: CallSession): string {
-  const direction = session.direction === "inbound" ? "Входящий" : session.direction === "outbound" ? "Исходящий" : "Телефонный";
-  const counterparty = session.direction === "inbound"
-    ? (session.caller || session.from || session.to)
-    : (session.to || session.caller || session.from);
+  if (session.direction === "inbound") {
+    return buildInboundCompletionText(session);
+  }
+  const direction = session.direction === "outbound" ? "Исходящий" : "Телефонный";
+  const counterparty = session.direction === "outbound"
+    ? (session.to || session.caller || session.from)
+    : (session.caller || session.from || session.to);
   const summary = session.result?.summary
     || (session.status === "failed" ? "Звонок завершился ошибкой." : "Звонок завершён.");
   const transcriptTail = (session.transcript ?? [])

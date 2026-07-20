@@ -78,6 +78,7 @@ DEFAULT_GENVOICE_VOICE_ID = "66cec8e5-c020-411a-996f-da7208baead1"  # Артём
 DEFAULT_GENVOICE_OUTPUT_FORMAT = "pcm_8000"
 DEFAULT_CONSULT_URL = "http://127.0.0.1:18776/voice/consult"
 DEFAULT_CONSULT_TIMEOUT = 5.0
+DEFAULT_BRIDGE_EVENT_TIMEOUT = 15.0
 OPENAI_RATE = 24000
 ELEVENLABS_OUTPUT_RATES = {
     "pcm_16000": 16000,
@@ -100,6 +101,14 @@ def _control_headers(**extra: str) -> dict[str, str]:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     return headers
+
+
+def _bridge_event_timeout() -> float:
+    try:
+        value = float(os.getenv("NOVOFON_BRIDGE_EVENT_TIMEOUT", str(DEFAULT_BRIDGE_EVENT_TIMEOUT)))
+    except (TypeError, ValueError):
+        value = DEFAULT_BRIDGE_EVENT_TIMEOUT
+    return min(max(1.0, value), 60.0)
 
 
 async def _post_consult_request(url: str, payload: dict[str, Any], *, timeout: float) -> dict[str, Any]:
@@ -552,7 +561,7 @@ class TextRealtimeElevenLabsBridge:
                                 "type": "server_vad",
                                 "threshold": 0.5,
                                 "prefix_padding_ms": 300,
-                                "silence_duration_ms": 500,
+                                "silence_duration_ms": 300,
                             },
                         }
                     },
@@ -884,7 +893,7 @@ class TextRealtimeElevenLabsBridge:
         )
 
         def post() -> None:
-            with urllib.request.urlopen(request, timeout=3) as response:
+            with urllib.request.urlopen(request, timeout=_bridge_event_timeout()) as response:
                 raw = response.read()
                 status = getattr(response, "status", 200)
                 if int(status) >= 400:

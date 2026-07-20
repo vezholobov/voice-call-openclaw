@@ -7,8 +7,10 @@ Therefore live dialog is implemented through Asterisk `app_audiosocket` and a
 small OpenClaw plugin that controls calls through AMI.
 
 Status: code and tests are packaged as a reusable private implementation kit.
-All live numbers, account IDs, hostnames, LAN/WAN IPs, passwords and API keys
-are replaced with placeholders.
+- All live numbers, account IDs, hostnames, LAN/WAN IPs, passwords and API keys
+  are replaced with placeholders.
+- Inbound completion notifications use a bounded five-line caller/message/
+  callback format; outbound notifications retain the detailed diagnostic form.
 
 ## Infographic: what goes where
 
@@ -104,6 +106,9 @@ npm test
 npm pack
 docker cp openclaw-novofon-voice-call-*.tgz openclaw-bot-N:/var/lib/openclaw/
 docker exec openclaw-bot-N openclaw plugins install /var/lib/openclaw/openclaw-novofon-voice-call-*.tgz --force
+# OpenClaw's extension trust scanner requires one consistent trusted owner.
+docker exec -u 0 openclaw-bot-N chown -R root:root /home/node/.openclaw/extensions/novofon-voice-call
+docker exec openclaw-bot-N openclaw plugins inspect novofon-voice-call
 docker restart openclaw-bot-N
 ```
 

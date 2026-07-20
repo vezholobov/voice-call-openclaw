@@ -92,6 +92,10 @@ export interface CallSession {
     reservationTime?: string;
     alternativeOffered?: string;
     confirmationName?: string;
+    callerName?: string;
+    organization?: string;
+    callbackNumber?: string;
+    message?: string;
     error?: unknown;
   };
 }
